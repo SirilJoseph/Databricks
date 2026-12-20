@@ -1,0 +1,2756 @@
+import requests
+import json
+import sys
+import os
+import time
+import re
+import html as html_lib
+import threading
+from datetime import datetime, timezone
+from configparser import ConfigParser
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from aqe_secrets import AQESecrets
+
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+
+MODE = "auto"
+OUTPUT_PATH = "/home/rundeck/projects/ATR-rundeck-agent/aaam-atr-v3-rundeck-onprem-scripts/AQE/UC_IO_AZ_ADF_LS/reports"
+REPORT_FILENAME = "Azure DataFactory Governance Report.html"
+TEST_LIMIT = 0
+AUTO_ENABLE_IA = True
+IA_AUTO_TERMINATION_MINUTES = 10
+IA_INITIAL_WAIT_SECONDS = 60
+IA_ENABLE_TIMEOUT = 420
+IA_POLL_INTERVAL = 20
+IA_STABILIZATION_SECONDS = 20
+IA_REQUIRED_CONSECUTIVE_PROBES = 3
+MAX_IR_WORKERS = 10
+MAX_TEST_WORKERS = 30
+MAX_DISCOVERY_WORKERS = 10
+THROTTLE_DELAY = 0.0
+
+HTTP_POOL_CONNECTIONS = 20
+HTTP_POOL_MAXSIZE = 50
+HTTP_MAX_RETRIES = 3
+HTTP_BACKOFF_FACTOR = 0.3
+
+DEBUG_CREDENTIAL_ANALYSIS = False
+DEBUG_CREDENTIAL_OUTPUT_DIR = os.path.join(OUTPUT_PATH, "_credential_debug")
+DEBUG_CREDENTIAL_PRINT_CONSOLE = False
+
+INDIVIDUAL_TARGET = {
+    "subscription_id": "xxxxxxxxxxxxxx",
+    "subscription_name": "xxxxxxxxxxxxxxx",
+    "resource_group": "xxxxxxxxxxxxxxxx",
+    "data_factory_name": "xxxxxxxxxx",
+}
+
+BULK_TARGETS = []
+
+
+# =============================================================================
+# VAULT
+# =============================================================================
+
+args = sys.argv
+if len(args) < 2:
+    print("Usage: python adf_governance_report.py <vault_password>")
+    sys.exit(1)
+
+parser = ConfigParser()
+with open(
+    "/home/rundeck/projects/ATR-rundeck-agent/"
+    "aaam-atr-v3-rundeck-onprem-scripts/settings.py"
+) as stream:
+    parser.read_string("[top]\n" + stream.read())
+ansibleVault = eval(parser.get("top", "LOCAL_VAULT"))
+
+try:
+    secvault = AQESecrets(vault_url=ansibleVault, vault_password=args[1])
+    CLIENT_ID = secvault.getSecret("AZURE_CLIENT_ID")
+    CLIENT_SECRET = secvault.getSecret("AZURE_SECRET")
+    TENANT_ID = secvault.getSecret("AZURE_TENANT")
+except Exception as e:
+    print(f"ERROR: Vault: {e}")
+    sys.exit(1)
+
+AUTHORITY = f"https://login.microsoftonline.com/{TENANT_ID}/oauth2/v2.0/token"
+MGMT = "https://management.azure.com"
+APIV = "2018-06-01"
+SKIP_TYPES = {
+    "Custom", "AzureFunction", "WebHook",
+    "HDInsightOnDemand", "AzureMLService", "AzureML",
+}
+
+
+# =============================================================================
+# HTTP SESSION
+# =============================================================================
+
+_session = None
+_session_lock = threading.Lock()
+
+
+def get_session():
+    global _session
+    if _session is not None:
+        return _session
+    with _session_lock:
+        if _session is not None:
+            return _session
+        s = requests.Session()
+        retry = Retry(
+            total=HTTP_MAX_RETRIES,
+            backoff_factor=HTTP_BACKOFF_FACTOR,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["GET", "POST"],
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(
+            pool_connections=HTTP_POOL_CONNECTIONS,
+            pool_maxsize=HTTP_POOL_MAXSIZE,
+            max_retries=retry,
+        )
+        s.mount("https://", adapter)
+        s.mount("http://", adapter)
+        _session = s
+    return _session
+
+
+# =============================================================================
+# AUTH
+# =============================================================================
+
+_token_lock = threading.Lock()
+_tcache = None
+_token_expires_at = 0
+
+
+def get_token():
+    global _tcache, _token_expires_at
+    now = time.time()
+    if _tcache and now < _token_expires_at - 60:
+        return _tcache
+    with _token_lock:
+        now = time.time()
+        if _tcache and now < _token_expires_at - 60:
+            return _tcache
+        r = get_session().post(
+            AUTHORITY,
+            data={
+                "grant_type": "client_credentials",
+                "client_id": CLIENT_ID,
+                "client_secret": CLIENT_SECRET,
+                "scope": "https://management.azure.com/.default",
+            },
+            timeout=30,
+        )
+        r.raise_for_status()
+        data = r.json()
+        _tcache = data["access_token"]
+        _token_expires_at = now + data.get("expires_in", 3600)
+        return _tcache
+
+
+def H(t):
+    return {"Authorization": f"Bearer {t}", "Content-Type": "application/json"}
+
+
+def AU(s, r, a):
+    return (
+        f"{MGMT}/subscriptions/{s}/resourceGroups/{r}"
+        f"/providers/Microsoft.DataFactory/factories/{a}"
+    )
+
+
+def IU(s, r, a, i):
+    return f"{AU(s, r, a)}/integrationRuntimes/{i}"
+
+
+# =============================================================================
+# PAGINATOR
+# =============================================================================
+
+def _paginate(url, token, params=None, timeout=30):
+    next_url = url
+    next_params = dict(params) if params else {}
+    is_first = True
+    while next_url:
+        try:
+            if is_first:
+                resp = get_session().get(
+                    next_url, headers=H(token), params=next_params, timeout=timeout
+                )
+                is_first = False
+            else:
+                resp = get_session().get(
+                    next_url, headers=H(token), timeout=timeout
+                )
+            if resp.status_code == 400:
+                try:
+                    eb = resp.json()
+                    ec = eb.get("error", {}).get("code", "") or eb.get("code", "BadRequest")
+                    em = (eb.get("error", {}).get("message", "")
+                          or eb.get("message", "") or resp.text[:300])
+                except Exception:
+                    ec, em = "BadRequest", resp.text[:300]
+                print(f"  WARN paginate 400 [{ec}]: {resp.url}\n       {em}")
+                return
+            if resp.status_code == 403:
+                print(f"  WARN paginate 403 (access denied): {resp.url}")
+                return
+            if resp.status_code == 404:
+                print(f"  WARN paginate 404 (not found): {resp.url}")
+                return
+            resp.raise_for_status()
+            body = resp.json()
+            yield from body.get("value", [])
+            next_url = body.get("nextLink")
+        except requests.exceptions.Timeout:
+            print(f"  WARN paginate timeout ({timeout}s): {next_url}")
+            return
+        except requests.exceptions.HTTPError as exc:
+            status = exc.response.status_code if exc.response else "?"
+            print(f"  WARN paginate HTTP {status}: {next_url}")
+            return
+        except requests.exceptions.ConnectionError as exc:
+            print(f"  WARN paginate connection error: {next_url} -> {exc}")
+            return
+        except Exception as exc:
+            print(f"  WARN paginate {type(exc).__name__}: {next_url} -> {exc}")
+            return
+
+
+# =============================================================================
+# DISCOVERY
+# =============================================================================
+
+def list_subs(token):
+    yield from _paginate(
+        f"{MGMT}/subscriptions", token, params={"api-version": "2022-12-01"}
+    )
+
+
+def list_adfs(token, sid, sname):
+    url = f"{MGMT}/subscriptions/{sid}/providers/Microsoft.DataFactory/factories"
+    facs = []
+    for f in _paginate(url, token, params={"api-version": APIV}):
+        parts = f.get("id", "").split("/")
+        ri = next(
+            (i for i, p in enumerate(parts) if p.lower() == "resourcegroups"), None
+        )
+        rg = (
+            parts[ri + 1]
+            if ri is not None and ri + 1 < len(parts)
+            else "Unknown"
+        )
+        facs.append({
+            "subscription_id": sid,
+            "subscription_name": sname,
+            "resource_group": rg,
+            "data_factory_name": f.get("name", ""),
+        })
+    return facs
+
+
+def auto_discover(token):
+    print("  Listing subscriptions...")
+    subs = [s for s in list_subs(token) if s.get("state") == "Enabled"]
+    print(f"  {len(subs)} enabled subscription(s)")
+    targets = []
+    with ThreadPoolExecutor(max_workers=MAX_DISCOVERY_WORKERS) as ex:
+        futs = {
+            ex.submit(list_adfs, token, s["subscriptionId"], s["displayName"]): s
+            for s in subs
+        }
+        for f in as_completed(futs):
+            s = futs[f]
+            try:
+                fs = f.result()
+                if fs:
+                    print(f"  {s['displayName']}: {len(fs)} ADF(s)")
+                    targets.extend(fs)
+            except Exception as exc:
+                print(f"  WARN {s.get('displayName', '?')}: {exc}")
+    print(f"  Total: {len(targets)} ADF(s)")
+    return targets
+
+
+# =============================================================================
+# LINKED SERVICES
+# =============================================================================
+
+def list_ls(token, sub, rg, adf):
+    url = AU(sub, rg, adf) + "/linkedservices"
+    params = {"api-version": APIV}
+    result = list(_paginate(url, token, params=params))
+    if result:
+        return result
+    try:
+        resp = get_session().get(url, headers=H(token), params=params, timeout=30)
+        if resp.status_code == 200:
+            return []
+        try:
+            eb = resp.json()
+            ec = eb.get("error", {}).get("code", "") or eb.get("code", "")
+            em = eb.get("error", {}).get("message", "") or eb.get("message", "")
+        except Exception:
+            ec, em = str(resp.status_code), resp.text[:200]
+        print(f"  WARN list_ls {adf}: HTTP {resp.status_code} [{ec}] {em}")
+    except Exception as exc:
+        print(f"  WARN list_ls {adf}: {exc}")
+    return []
+
+
+# =============================================================================
+# LIST ALL INTEGRATION RUNTIMES IN A FACTORY
+# =============================================================================
+
+def list_irs(token, sub, rg, adf):
+    """Return all IR objects from the factory (not just ones used by linked services)."""
+    url = AU(sub, rg, adf) + "/integrationRuntimes"
+    return list(_paginate(url, token, params={"api-version": APIV}))
+
+
+# =============================================================================
+# PARAMETERIZED LS DETECTION
+# =============================================================================
+
+PARAM_PATTERNS = [
+    re.compile(r"@\{"),
+    re.compile(r"@linkedService\("),
+    re.compile(r"@dataset\("),
+    re.compile(r"@pipeline\(\)"),
+    re.compile(r"@activity\("),
+    re.compile(r"@variables\("),
+    re.compile(r"@parameters\("),
+    re.compile(r"@concat\("),
+    re.compile(r"@if\("),
+    re.compile(r"@coalesce\("),
+    re.compile(r"\$\{[^}]+\}"),
+    re.compile(r"\{\{[^}]+\}\}"),
+]
+PARAM_SENSITIVE_KEYS = {
+    "server", "host", "url", "baseurl", "endpoint", "database", "databasename",
+    "catalog", "connectionstring", "connection_string", "accountname", "accountkey",
+    "sasuri", "serviceprincipalid", "tenant", "subscriptionid", "resourcegroupname",
+    "workspaceid", "workspacename", "clusterid",
+}
+INCOMPLETE_HINTS = {
+    "fill_me", "fill-me", "fillme", "your_", "placeholder", "change_me", "changeme",
+    "todo", "tbd", "<your", "<fill", "example.com", "contoso",
+}
+PARAM_DESCRIPTION_HINTS = {
+    "parameterized", "parametrized", "dynamic", "runtime", "template", "placeholder",
+}
+
+
+def _is_param_value(val):
+    if not isinstance(val, str):
+        return False, None
+    for pat in PARAM_PATTERNS:
+        m = pat.search(val)
+        if m:
+            return True, m.group(0)
+    return False, None
+
+
+def _scan_for_params(obj, path="", hits=None):
+    if hits is None:
+        hits = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            fp = f"{path}.{k}" if path else k
+            found, snippet = _is_param_value(v)
+            if found:
+                hits.append((fp, snippet))
+            elif isinstance(v, (dict, list)):
+                _scan_for_params(v, fp, hits)
+    elif isinstance(obj, list):
+        for i, item in enumerate(obj):
+            _scan_for_params(item, f"{path}[{i}]", hits)
+    return hits
+
+
+def classify_parameterization(ls):
+    props = ls.get("properties", {}) or {}
+    tp = props.get("typeProperties", {}) or {}
+    ls_params = props.get("parameters", {}) or {}
+    description = props.get("description", "") or ""
+    result = {
+        "is_parameterized": False,
+        "param_reason": "",
+        "param_locations": [],
+        "param_type": "none",
+    }
+    if ls_params:
+        param_names = list(ls_params.keys())
+        result["is_parameterized"] = True
+        result["param_type"] = "ls_parameters"
+        result["param_reason"] = (
+            f"Linked service defines {len(param_names)} parameter(s): "
+            + ", ".join(param_names[:8])
+            + (" ..." if len(param_names) > 8 else "")
+        )
+        result["param_locations"] = [f"parameters.{n}" for n in param_names[:10]]
+    tp_hits = _scan_for_params(tp)
+    if tp_hits:
+        result["is_parameterized"] = True
+        locs = [f"{p} ({s!r})" for p, s in tp_hits[:10]]
+        if result["param_type"] == "none":
+            result["param_type"] = "expression"
+        if not result["param_reason"]:
+            result["param_reason"] = (
+                "Expression(s) in typeProperties: "
+                + "; ".join(locs[:5])
+                + (" ..." if len(locs) > 5 else "")
+            )
+        else:
+            result["param_reason"] += (
+                " | Expressions in typeProperties: " + "; ".join(locs[:3])
+            )
+        result["param_locations"].extend([p for p, _ in tp_hits[:10]])
+    raw_json = json.dumps(props)
+    old_style = re.findall(r"@\{?linkedService\(\)[^}]*\}?", raw_json)
+    if old_style and not result["is_parameterized"]:
+        result["is_parameterized"] = True
+        result["param_type"] = "dataset_ref"
+        result["param_reason"] = (
+            "Uses linkedService() references: " + "; ".join(set(old_style[:3]))
+        )
+    if not result["is_parameterized"]:
+        for hint in PARAM_DESCRIPTION_HINTS:
+            if hint in description.lower():
+                result["is_parameterized"] = True
+                result["param_type"] = "description_hint"
+                result["param_reason"] = (
+                    f"Description contains '{hint}': {description[:120]}"
+                )
+                break
+    if not result["is_parameterized"] and isinstance(tp, dict):
+        for k, v in tp.items():
+            if k.lower() in PARAM_SENSITIVE_KEYS and isinstance(v, str):
+                for hint in INCOMPLETE_HINTS:
+                    if hint in v.lower().strip():
+                        result["is_parameterized"] = True
+                        result["param_type"] = "incomplete_value"
+                        result["param_reason"] = (
+                            f"Key '{k}' has placeholder value: {v[:80]!r}"
+                        )
+                        result["param_locations"].append(k)
+                        break
+                if result["is_parameterized"]:
+                    break
+    return result
+
+
+# =============================================================================
+# CREDENTIAL AUDIT
+# =============================================================================
+
+AUTH_TYPE_KEYS = {
+    "authenticationtype", "authentication", "authtype",
+    "alwaysencryptedakvauthority", "alwaysencryptedakvauthtype", "aaborakvauthority",
+}
+MI_AUTH_NORM = {
+    "managedidentity", "systemassignedmanagedidentity",
+    "userassignedmanagedidentity", "managedserviceidentity", "msi",
+}
+SP_AUTH_NORM = {"serviceprincipal", "serviceprincipalcert"}
+CONN_STR_SECRET_KEYS = {
+    "password", "pwd", "accountkey", "sharedaccesskey",
+    "secret", "sastoken", "sharedsecret",
+}
+NO_CRED_LS_TYPES = {
+    "AzureFunction", "Custom", "WebHook",
+    "HDInsightOnDemand", "AzureMLService", "AzureML", "AzureBatch",
+}
+
+
+def _norm(v):
+    return re.sub(r"[^a-z0-9]", "", str(v or "").lower())
+
+
+def analyze_credentials(ls):
+    props = ls.get("properties", {}) or {}
+    tp = props.get("typeProperties", {}) or {}
+    if not isinstance(tp, dict):
+        tp = {}
+    ls_type = props.get("type", "Unknown")
+    keyvault_hits, securestr_hits = [], []
+    mi_hits, sp_hits, anon_hits = [], [], []
+    has_encrypted_cred = False
+    encrypted_cred_path = ""
+    conn_str_secrets, conn_str_clean = [], []
+
+    def _walk(obj, path=""):
+        nonlocal has_encrypted_cred, encrypted_cred_path
+        if isinstance(obj, dict):
+            node_type = str(obj.get("type", ""))
+            if node_type == "AzureKeyVaultSecret":
+                store = obj.get("store", {}).get("referenceName", "?")
+                secret = obj.get("secretName", "?")
+                keyvault_hits.append((path or "field", f"store={store}, secret={secret}"))
+                return
+            if node_type == "SecureString":
+                securestr_hits.append((path or "field",))
+                return
+            for k, v in obj.items():
+                fp = f"{path}.{k}" if path else k
+                kl = k.lower()
+                if kl == "encryptedcredential":
+                    if isinstance(v, str) and v.strip():
+                        has_encrypted_cred = True
+                        encrypted_cred_path = fp
+                    continue
+                if kl in AUTH_TYPE_KEYS:
+                    if isinstance(v, str) and v.strip():
+                        _classify_auth(v, fp)
+                    continue
+                if kl == "credential" and isinstance(v, dict):
+                    ct = str(v.get("type", ""))
+                    ref = v.get("referenceName", "")
+                    if _norm(ct) in MI_AUTH_NORM or "managedidentity" in _norm(ct) or ref:
+                        mi_hits.append((fp, f"type={ct} ref={ref}"))
+                    continue
+                if kl in ("serviceprincipalid", "clientid"):
+                    if isinstance(v, str) and v.strip():
+                        sp_hits.append((fp, f"{k}={v[:40]}"))
+                    continue
+                if kl in ("connectionstring", "connection_string", "conn_str"):
+                    if isinstance(v, str) and v.strip():
+                        _check_connstr(v, fp)
+                    elif isinstance(v, dict):
+                        _walk(v, fp)
+                    continue
+                if isinstance(v, (dict, list)):
+                    _walk(v, fp)
+        elif isinstance(obj, list):
+            for i, item in enumerate(obj):
+                _walk(item, f"{path}[{i}]")
+
+    def _classify_auth(val, path):
+        n = _norm(val)
+        if n in MI_AUTH_NORM:
+            mi_hits.append((path, val))
+        elif n in SP_AUTH_NORM:
+            sp_hits.append((path, val))
+        elif n == "anonymous":
+            anon_hits.append((path, val))
+
+    def _check_connstr(cs, path):
+        lower = cs.lower()
+        found_secret = False
+        for skey in CONN_STR_SECRET_KEYS:
+            m = re.search(rf"{skey}\s*=\s*[^;]+", lower)
+            if m:
+                val = m.group(0).split("=", 1)[1].strip().rstrip(";").strip("'\"")
+                if val and val != "**********" and not val.startswith("@"):
+                    found_secret = True
+                    break
+        (conn_str_secrets if found_secret else conn_str_clean).append((path,))
+
+    _walk(tp)
+    has_kv = bool(keyvault_hits)
+    has_ss = bool(securestr_hits)
+    has_mi = bool(mi_hits)
+    has_sp = bool(sp_hits)
+    has_anon = bool(anon_hits)
+    has_conn_secret = bool(conn_str_secrets)
+    has_conn_clean = bool(conn_str_clean)
+
+    if has_mi and has_sp:
+        real_sp = [
+            h for h in sp_hits
+            if not h[1].startswith("serviceprincipalid=")
+            and not h[1].startswith("clientid=")
+        ]
+        has_sp = bool(real_sp)
+
+    if has_kv:
+        kv_detail = "; ".join(f"Key Vault at {p}: {d}" for p, d in keyvault_hits[:5])
+        if has_ss:
+            ss_detail = "; ".join(f"SecureString at {p}" for (p,) in securestr_hits[:5])
+            return _cr(
+                "Key Vault + SecureString (Mixed)", "Medium",
+                f"MIXED: {kv_detail} | {ss_detail} - move all secrets to Key Vault",
+            )
+        extra = (
+            " + Managed Identity" if has_mi else
+            " + Service Principal" if has_sp else ""
+        )
+        return _cr(f"Key Vault{extra}", "Low", kv_detail)
+    if has_ss:
+        detail = "; ".join(f"SecureString at {p}" for (p,) in securestr_hits[:5])
+        return _cr(
+            "Hardcoded (SecureString)", "High",
+            detail + " - secret embedded in ADF, move to Key Vault",
+        )
+    if has_encrypted_cred and not has_mi:
+        return _cr(
+            "Hardcoded (Encrypted by IR)", "High",
+            f"{encrypted_cred_path}: password/key stored in ADF "
+            "(encrypted by Integration Runtime) - move to Key Vault",
+        )
+    if has_conn_secret and not has_mi:
+        detail = "; ".join(f"embedded secret in {p}" for (p,) in conn_str_secrets[:5])
+        return _cr(
+            "Hardcoded (Connection String)", "High",
+            detail + " - move secrets to Key Vault",
+        )
+    if has_mi:
+        detail = "; ".join(f"{p}: {v}" for p, v in mi_hits[:5])
+        extras = []
+        if has_conn_clean:
+            extras.append("connection string present (no embedded secrets)")
+        if has_encrypted_cred:
+            extras.append("encryptedCredential present (likely leftover, MI overrides)")
+        if extras:
+            detail += " | " + "; ".join(extras)
+        return _cr("Managed Identity", "Low", detail)
+    if has_sp:
+        detail = "; ".join(f"{p}: {v}" for p, v in sp_hits[:5])
+        return _cr(
+            "Service Principal", "Medium",
+            detail + " - verify SP secret is in Key Vault",
+        )
+    if has_anon:
+        detail = "; ".join(f"{p}: {v}" for p, v in anon_hits[:5])
+        return _cr("Anonymous", "None", detail)
+    if ls_type in NO_CRED_LS_TYPES:
+        return _cr(
+            "No Credentials Required", "None",
+            f"{ls_type} uses platform-managed authentication",
+        )
+    if has_conn_clean and not has_conn_secret and not has_encrypted_cred:
+        present = ", ".join(sorted(tp.keys())) if tp else "none"
+        return _cr(
+            "Managed Identity (Inferred)", "Low",
+            f"Connection string has no embedded secrets - "
+            f"auth handled by Managed Identity or equivalent. Fields: {present}",
+        )
+    if not has_encrypted_cred and not has_conn_secret:
+        present = ", ".join(sorted(tp.keys())) if tp else "none"
+        return _cr(
+            "Managed Identity (Inferred)", "Low",
+            f"No secrets in ADF JSON - only config fields present ({present}). "
+            "Auth handled by Managed Identity or equivalent passwordless method.",
+        )
+    result = _cr(
+        "Unknown", "Unknown",
+        f"Could not classify credential storage for {ls_type}. "
+        f"typeProperties keys: {sorted(tp.keys())}.",
+    )
+    _dump_debug(ls, result)
+    return result
+
+
+def _cr(method, risk, details):
+    return {
+        "credential_method": method,
+        "credential_risk": risk,
+        "credential_details": details,
+    }
+
+
+def _dump_debug(ls, result):
+    if not DEBUG_CREDENTIAL_ANALYSIS:
+        return
+    try:
+        os.makedirs(DEBUG_CREDENTIAL_OUTPUT_DIR, exist_ok=True)
+        props = ls.get("properties", {}) or {}
+        tp = props.get("typeProperties", {}) or {}
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+        ls_name = re.sub(r"[^A-Za-z0-9._-]", "_", ls.get("name", "unknown"))[:80]
+        fpath = os.path.join(
+            DEBUG_CREDENTIAL_OUTPUT_DIR, f"{ts}_unknown_{ls_name}.json"
+        )
+        with open(fpath, "w", encoding="utf-8") as fh:
+            json.dump({
+                "linked_service_name": ls.get("name", ""),
+                "linked_service_type": props.get("type", ""),
+                "result": result,
+                "typeProperties_keys": sorted(tp.keys()) if isinstance(tp, dict) else [],
+                "raw_typeProperties": tp,
+                "raw_linked_service": ls,
+            }, fh, indent=2, ensure_ascii=False, default=str)
+        if DEBUG_CREDENTIAL_PRINT_CONSOLE:
+            print(f"    [cred-debug] {ls.get('name','?')} -> {fpath}")
+    except Exception as exc:
+        if DEBUG_CREDENTIAL_PRINT_CONSOLE:
+            print(f"    [cred-debug] failed: {exc}")
+
+
+# =============================================================================
+# ERROR PARSING
+# =============================================================================
+
+def parse_resp(d):
+    if not d or not isinstance(d, dict):
+        return "UNKNOWN", "Empty response"
+    if (
+        d.get("succeeded") is True
+        or str(d.get("status", "")).lower() in ("succeeded", "success")
+        or d.get("connected") is True
+    ):
+        return None, None
+    el = d.get("errors", [])
+    if el and isinstance(el, list):
+        c, m = [], []
+        for i in el:
+            if isinstance(i, dict):
+                if i.get("code"):
+                    c.append(str(i["code"]))
+                if i.get("message"):
+                    m.append(str(i["message"]))
+            elif isinstance(i, str):
+                m.append(i)
+        return (", ".join(c) or "UNKNOWN", " | ".join(m) or "Unknown error")
+    eo = d.get("error", {})
+    if eo and isinstance(eo, dict):
+        c = eo.get("code", "")
+        m = eo.get("message", "")
+        if c or m:
+            return (str(c) or "UNKNOWN", str(m) or "Unknown error")
+    c = d.get("errorCode") or d.get("code") or ""
+    m = d.get("message") or d.get("errorMessage") or ""
+    if c or m:
+        return (str(c) or "UNKNOWN", str(m) or "Unknown error")
+    if d.get("succeeded") is False:
+        return "UNKNOWN", "Failed"
+    return "UNKNOWN", f"Unrecognized: {json.dumps(d)[:200]}"
+
+
+# =============================================================================
+# SHIR NODE FETCHING  (with /nodes primary + /getStatus fallback)
+# =============================================================================
+
+def _extract_shir_nodes_from_status(payload):
+    """
+    Parse SHIR node details from a /getStatus response.
+    Azure embeds node info in different places depending on the IR version.
+    """
+    nodes = []
+    if not isinstance(payload, dict):
+        return nodes
+
+    props = payload.get("properties", {}) or {}
+    tp = props.get("typeProperties", {}) or {}
+
+    # Try all known locations where Azure puts node lists
+    candidate_lists = []
+    for candidate in (
+        payload.get("nodes"),
+        props.get("nodes"),
+        tp.get("nodes"),
+        tp.get("selfHostedIntegrationRuntimeNodes"),
+    ):
+        if isinstance(candidate, list):
+            candidate_lists.append(candidate)
+
+    for lst in candidate_lists:
+        for node in lst:
+            if not isinstance(node, dict):
+                continue
+            np = node.get("properties", {})
+            if not isinstance(np, dict):
+                np = {}
+            src = np if np else node
+            nodes.append({
+                "node_name": (
+                    node.get("name")
+                    or node.get("nodeName")
+                    or src.get("nodeName")
+                    or src.get("name", "")
+                ),
+                "status": src.get("status", node.get("status", "Unknown")),
+                "ip_address": (
+                    src.get("ipAddress", "")
+                    or src.get("ip", "")
+                    or node.get("ipAddress", "")
+                ),
+                "machine_name": (
+                    src.get("machineName", "")
+                    or src.get("hostName", "")
+                    or node.get("machineName", "")
+                ),
+                "version": src.get("version", node.get("version", "")),
+                "os_type": src.get("osType", node.get("osType", "")),
+                "max_concurrent_jobs": (
+                    src.get("concurrentJobsLimit", "")
+                    or src.get("maxConcurrentJobs", "")
+                    or node.get("concurrentJobsLimit", "")
+                ),
+                "active_jobs": (
+                    src.get("activeJobs", src.get("concurrentJobs",
+                    node.get("activeJobs", 0)))
+                ),
+                "last_heartbeat": (
+                    src.get("lastHeartbeatTime", "")
+                    or src.get("lastConnectTime", "")
+                    or node.get("lastHeartbeatTime", "")
+                ),
+                "is_active_dispatcher": (
+                    src.get("isActiveDispatcher",
+                    node.get("isActiveDispatcher", False))
+                ),
+            })
+
+    return nodes
+
+
+def get_shir_nodes(token, sub, rg, adf, irn):
+    """
+    Fetch Self-Hosted IR node details.
+    Primary:  GET /integrationRuntimes/{irn}/nodes
+    Fallback: POST /integrationRuntimes/{irn}/getStatus
+    """
+    # ── Attempt 1: /nodes endpoint ──────────────────────────────────────────
+    try:
+        url = f"{IU(sub, rg, adf, irn)}/nodes"
+        resp = get_session().get(
+            url, headers=H(token), params={"api-version": APIV}, timeout=30
+        )
+        if resp.status_code == 200:
+            nodes = []
+            for node in resp.json().get("value", []):
+                p = node.get("properties", {})
+                nodes.append({
+                    "node_name": node.get("name", ""),
+                    "status": p.get("status", "Unknown"),
+                    "ip_address": p.get("ipAddress", ""),
+                    "machine_name": p.get("machineName", ""),
+                    "version": p.get("version", ""),
+                    "os_type": p.get("osType", ""),
+                    "max_concurrent_jobs": p.get("concurrentJobsLimit", ""),
+                    "active_jobs": p.get("activeJobs", 0),
+                    "last_heartbeat": p.get("lastHeartbeatTime", ""),
+                    "is_active_dispatcher": p.get("isActiveDispatcher", False),
+                })
+            print(
+                f"    SHIR nodes via /nodes: {adf}/{irn} -> {len(nodes)} node(s)"
+            )
+            return nodes
+        # 404 is expected on some IR versions — fall through to getStatus
+        if resp.status_code != 404:
+            print(
+                f"    WARN SHIR /nodes {adf}/{irn}: HTTP {resp.status_code}"
+            )
+    except Exception as exc:
+        print(f"    WARN SHIR /nodes {adf}/{irn}: {exc}")
+
+    # ── Attempt 2: /getStatus fallback ──────────────────────────────────────
+    try:
+        resp = get_session().post(
+            IU(sub, rg, adf, irn) + "/getStatus",
+            headers=H(token),
+            params={"api-version": APIV},
+            timeout=30,
+        )
+        if resp.status_code == 200:
+            nodes = _extract_shir_nodes_from_status(resp.json())
+            if nodes:
+                print(
+                    f"    SHIR nodes via /getStatus: {adf}/{irn} -> {len(nodes)} node(s)"
+                )
+            else:
+                print(
+                    f"    WARN SHIR /getStatus {adf}/{irn}: response had no node data"
+                )
+            return nodes
+        print(
+            f"    WARN SHIR /getStatus {adf}/{irn}: HTTP {resp.status_code}"
+        )
+    except Exception as exc:
+        print(f"    WARN SHIR /getStatus {adf}/{irn}: {exc}")
+
+    return []
+
+
+# =============================================================================
+# IR DETAIL FETCH
+# =============================================================================
+
+def get_ir_det(token, sub, rg, adf, irn):
+    """
+    Fetch type, SSIS flag, and (for SelfHosted) node details.
+    For Managed IRs also fetches interactive authoring state
+    (used internally for warmup logic only — not shown in report).
+    """
+    ir_info = {
+        "name": irn,
+        "type": "Unknown",
+        "is_ssis": False,
+        "properties": {},
+        "ia_cap": None,
+        "ia_state": None,
+        "shir_nodes": [],
+    }
+    try:
+        r = get_session().get(
+            IU(sub, rg, adf, irn),
+            headers=H(token),
+            params={"api-version": APIV},
+            timeout=30,
+        )
+        r.raise_for_status()
+        d = r.json()
+        p = d.get("properties", {})
+        ir_info["type"] = p.get("type", "Unknown")
+        ir_info["is_ssis"] = _ssis(d)
+        ir_info["properties"] = p
+    except Exception as exc:
+        print(f"    WARN get_ir_det {irn}: {exc}")
+        return ir_info
+
+    # SelfHosted: fetch node details only
+    if ir_info["type"] == "SelfHosted":
+        ir_info["shir_nodes"] = get_shir_nodes(token, sub, rg, adf, irn)
+
+    # Managed: fetch state for warmup logic (not surfaced in report)
+    elif ir_info["type"] == "Managed":
+        try:
+            rs = get_session().post(
+                IU(sub, rg, adf, irn) + "/getStatus",
+                headers=H(token),
+                params={"api-version": APIV},
+                timeout=30,
+            )
+            rs.raise_for_status()
+            sp = rs.json().get("properties", {})
+            ir_info["ia_state"] = sp.get("state")
+            ia_from = sp.get("typeProperties", {}).get(
+                "interactiveCapabilityStatus", {}
+            )
+            if isinstance(ia_from, dict) and ia_from.get("status"):
+                ir_info["ia_cap"] = ia_from["status"]
+            elif isinstance(ia_from, str) and ia_from:
+                ir_info["ia_cap"] = ia_from
+        except Exception as exc:
+            print(f"    WARN getStatus {irn}: {exc}")
+
+    return ir_info
+
+
+def _ssis(d):
+    tp = d.get("properties", {}).get("typeProperties", {})
+    return (
+        "ssisProperties" in tp
+        or "catalogInfo" in tp
+        or "catalogInfo" in tp.get("computeProperties", {})
+        or "ssis" in d.get("properties", {}).get("description", "").lower()
+    )
+
+
+def ir_state_fetch(token, sub, rg, adf, irn):
+    try:
+        r = get_session().post(
+            IU(sub, rg, adf, irn) + "/getStatus",
+            headers=H(token),
+            params={"api-version": APIV},
+            timeout=30,
+        )
+        r.raise_for_status()
+        return r.json().get("properties", {}).get("state", "Unknown")
+    except Exception:
+        return "Unknown"
+
+
+def needs_ia(info):
+    return info.get("type") == "Managed" and not info.get("is_ssis", False)
+
+
+def ia_on(info):
+    cap = info.get("ia_cap")
+    if cap is not None:
+        return str(cap).lower() in ("enabled", "active", "running", "started")
+    state = info.get("ia_state", "")
+    if state:
+        return str(state).lower() in ("started", "starting", "running")
+    return None
+
+
+def do_enable(token, sub, rg, adf, irn, mins):
+    try:
+        r = get_session().post(
+            IU(sub, rg, adf, irn) + "/enableInteractiveQuery",
+            headers=H(token),
+            params={"api-version": APIV},
+            json={"autoTerminationMinutes": mins},
+            timeout=60,
+        )
+        if r.status_code in (200, 202):
+            return "accepted"
+        if r.status_code == 405:
+            return "not_supported"
+        if r.status_code == 409 or "already" in r.text.lower():
+            return "already_active"
+        return "failed"
+    except Exception:
+        return "failed"
+
+
+def ir_disp(t, ssis=False):
+    if ssis:
+        return "SSIS Integration Runtime"
+    return {
+        "SelfHosted": "Self-Hosted Integration Runtime",
+        "Managed": "Azure Integration Runtime (Managed VNET)",
+        "Linked": "Linked Integration Runtime",
+    }.get(t, "Azure Integration Runtime")
+
+
+def probe(token, sub, rg, adf, irn):
+    body = {
+        "linkedService": {
+            "name": "__probe__",
+            "properties": {
+                "type": "AzureBlobStorage",
+                "typeProperties": {
+                    "connectionString": (
+                        "DefaultEndpointsProtocol=https;AccountName=probe;"
+                        "AccountKey=dGVzdA==;EndpointSuffix=core.windows.net"
+                    )
+                },
+            },
+        },
+        "integrationRuntime": {
+            "referenceName": irn,
+            "type": "IntegrationRuntimeReference",
+        },
+    }
+    try:
+        r = get_session().post(
+            AU(sub, rg, adf) + "/testConnectivity",
+            headers=H(token),
+            params={"api-version": APIV},
+            json=body,
+            timeout=60,
+        )
+        t = r.text
+        return not (
+            "9054" in t
+            or "Failed to connect to Integration Runtime" in t
+            or "connection is broken" in t
+        )
+    except Exception:
+        return False
+
+
+def wait_ready(token, sub, rg, adf, irn):
+    time.sleep(IA_INITIAL_WAIT_SECONDS)
+    el, con = IA_INITIAL_WAIT_SECONDS, 0
+    while el < IA_ENABLE_TIMEOUT:
+        if probe(token, sub, rg, adf, irn):
+            con += 1
+            if con >= IA_REQUIRED_CONSECUTIVE_PROBES:
+                if IA_STABILIZATION_SECONDS > 0:
+                    time.sleep(IA_STABILIZATION_SECONDS)
+                    el += IA_STABILIZATION_SECONDS
+                return True, el
+        else:
+            con = 0
+        w = min(IA_POLL_INTERVAL, IA_ENABLE_TIMEOUT - el)
+        if w <= 0:
+            break
+        time.sleep(w)
+        el += w
+    return False, el
+
+
+def warmup_ir(token, task):
+    sub, rg, adf, irn = task["sub"], task["rg"], task["adf"], task["irn"]
+    if task["already"]:
+        if probe(token, sub, rg, adf, irn):
+            return {
+                "irn": irn, "adf": adf, "st": "ready",
+                "w": 0, "act": "Already Enabled (Verified)",
+            }
+        ok, w = wait_ready(token, sub, rg, adf, irn)
+        return {
+            "irn": irn, "adf": adf,
+            "st": "ready" if ok else "timeout",
+            "w": w, "act": "Already Enabled (Waited)",
+        }
+    res = do_enable(token, sub, rg, adf, irn, IA_AUTO_TERMINATION_MINUTES)
+    if res == "not_supported":
+        return {"irn": irn, "adf": adf, "st": "not_supported", "w": 0, "act": "SSIS-IR"}
+    if res in ("accepted", "already_active"):
+        act = (
+            f"Auto-Enabled ({IA_AUTO_TERMINATION_MINUTES}m)"
+            if res == "accepted" else "Already Active"
+        )
+        ok, w = wait_ready(token, sub, rg, adf, irn)
+        return {
+            "irn": irn, "adf": adf,
+            "st": "ready" if ok else "timeout",
+            "w": w, "act": act,
+        }
+    return {"irn": irn, "adf": adf, "st": "failed", "w": 0, "act": "Failed"}
+
+
+# =============================================================================
+# LS TEST
+# =============================================================================
+
+SKIP_REASON_TYPE = "NOT_SUPPORTED"
+SKIP_REASON_PARAM = "PARAMETERIZED"
+
+
+def get_ir(ls):
+    cv = ls.get("properties", {}).get("connectVia")
+    return (
+        cv.get("referenceName", "AutoResolveIntegrationRuntime")
+        if cv else "AutoResolveIntegrationRuntime"
+    )
+
+
+def test_ls(token, sub, rg, adf, sname, ls, irn, ird):
+    name = ls.get("name", "?")
+    typ = ls.get("properties", {}).get("type", "?")
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    cred = analyze_credentials(ls)
+    param_info = classify_parameterization(ls)
+    if typ in SKIP_TYPES:
+        res = {
+            "s": "Skipped",
+            "c": SKIP_REASON_TYPE,
+            "m": f"Type '{typ}' not supported for connectivity testing",
+            "t": ts,
+        }
+    elif param_info["is_parameterized"]:
+        res = {
+            "s": "Skipped",
+            "c": SKIP_REASON_PARAM,
+            "m": param_info["param_reason"],
+            "t": ts,
+        }
+    else:
+        res = _do_test(token, sub, rg, adf, ls, irn, ts)
+    if THROTTLE_DELAY > 0:
+        time.sleep(THROTTLE_DELAY)
+    return {
+        "adf_name": adf,
+        "resource_group": rg,
+        "subscription_name": sname,
+        "linked_service_name": name,
+        "linked_service_type": typ,
+        "ir_name": irn,
+        "ir_type": ird,
+        "status": res["s"],
+        "error_code": res["c"],
+        "error_details": res["m"],
+        "tested_at": res["t"],
+        "credential_method": cred["credential_method"],
+        "credential_risk": cred["credential_risk"],
+        "credential_details": cred["credential_details"],
+        "is_parameterized": param_info["is_parameterized"],
+        "param_type": param_info["param_type"],
+        "param_reason": param_info["param_reason"],
+        "param_locations": "; ".join(param_info["param_locations"][:10]),
+    }
+
+
+def _do_test(token, sub, rg, adf, ls, irn, ts):
+    body = {
+        "linkedService": {
+            "name": ls.get("name", ""),
+            "properties": ls.get("properties", {}),
+        },
+        "integrationRuntime": {
+            "referenceName": irn,
+            "type": "IntegrationRuntimeReference",
+        },
+    }
+    try:
+        r = get_session().post(
+            AU(sub, rg, adf) + "/testConnectivity",
+            headers=H(token),
+            params={"api-version": APIV},
+            json=body,
+            timeout=120,
+        )
+        if 200 <= r.status_code < 300:
+            try:
+                data = r.json()
+            except Exception:
+                return {"s": "Connection Successful", "c": "N/A", "m": "N/A", "t": ts}
+            ec, em = parse_resp(data)
+            if ec is None:
+                return {"s": "Connection Successful", "c": "N/A", "m": "N/A", "t": ts}
+            return {"s": "Connection Failed", "c": ec, "m": em, "t": ts}
+        ec, em = f"HTTP_{r.status_code}", r.text
+        try:
+            data = r.json()
+            pc, pm = parse_resp(data)
+            if pc and pc != "UNKNOWN":
+                ec, em = pc, pm
+            else:
+                info = data.get("error", data)
+                ec = info.get("code", ec)
+                em = info.get("message", em)
+        except Exception:
+            pass
+        return {"s": "Connection Failed", "c": str(ec), "m": str(em), "t": ts}
+    except requests.exceptions.Timeout:
+        return {"s": "Connection Failed", "c": "TIMEOUT", "m": "Timed out", "t": ts}
+    except Exception as e:
+        return {"s": "Connection Failed", "c": "ERROR", "m": str(e), "t": ts}
+
+
+# =============================================================================
+# MANAGED PRIVATE ENDPOINTS
+# =============================================================================
+
+def list_managed_private_endpoints(token, sub, rg, adf):
+    endpoints = []
+    vnet_url = f"{AU(sub, rg, adf)}/managedVirtualNetworks"
+    try:
+        resp = get_session().get(
+            vnet_url, headers=H(token), params={"api-version": APIV}, timeout=30
+        )
+        if resp.status_code in (400, 404):
+            return endpoints
+        if resp.status_code == 403:
+            print(f"  WARN Managed Private Endpoint 403: {adf}")
+            return endpoints
+        resp.raise_for_status()
+        vnets = resp.json().get("value", [])
+    except Exception as exc:
+        print(f"  WARN Managed Private Endpoint vnets {adf}: {exc}")
+        return endpoints
+    for vnet in vnets:
+        vnet_name = vnet.get("name", "default")
+        ep_url = (
+            f"{AU(sub, rg, adf)}/managedVirtualNetworks/{vnet_name}"
+            f"/managedPrivateEndpoints"
+        )
+        try:
+            resp = get_session().get(
+                ep_url, headers=H(token), params={"api-version": APIV}, timeout=30
+            )
+            if resp.status_code != 200:
+                continue
+            for ep in resp.json().get("value", []):
+                props = ep.get("properties", {})
+                cs = props.get("connectionState", {})
+                endpoints.append({
+                    "adf_name": adf,
+                    "vnet_name": vnet_name,
+                    "endpoint_name": ep.get("name", ""),
+                    "group_id": props.get("groupId", ""),
+                    "fqdns": (
+                        ", ".join(props.get("fqdns", []))
+                        if props.get("fqdns") else ""
+                    ),
+                    "status": cs.get("status", "Unknown"),
+                    "description": cs.get("description", ""),
+                    "provisioning_state": props.get("provisioningState", ""),
+                })
+        except Exception as exc:
+            print(f"  WARN Managed Private Endpoint {adf}/{vnet_name}: {exc}")
+    return endpoints
+
+
+# =============================================================================
+# PARALLEL ADF DATA FETCH
+# =============================================================================
+
+def _fetch_adf_data(token, target):
+    sub = target["subscription_id"]
+    rg  = target["resource_group"]
+    adf = target["data_factory_name"]
+
+    # Fetch linked services
+    svcs = list_ls(token, sub, rg, adf)
+    used_irs = set(get_ir(ls) for ls in svcs)
+
+    # Enumerate ALL IRs in the factory so SelfHosted IRs are never missed
+    all_ir_objs = list_irs(token, sub, rg, adf)
+    all_ir_names = [ir.get("name") for ir in all_ir_objs if ir.get("name")]
+
+    irm = {}
+    if all_ir_names:
+        with ThreadPoolExecutor(max_workers=min(len(all_ir_names), 8)) as ex:
+            futs = {
+                ex.submit(get_ir_det, token, sub, rg, adf, irn): irn
+                for irn in all_ir_names
+            }
+            for f in as_completed(futs):
+                irn = futs[f]
+                try:
+                    irm[irn] = f.result()
+                except Exception as exc:
+                    print(f"    WARN IR {adf}/{irn}: {exc}")
+                    irm[irn] = {
+                        "name": irn, "type": "Unknown", "is_ssis": False,
+                        "properties": {}, "ia_cap": None, "ia_state": None,
+                        "shir_nodes": [],
+                    }
+
+    eps = list_managed_private_endpoints(token, sub, rg, adf)
+
+    return {
+        "target": target,
+        "services": svcs,
+        "used_irs": used_irs,
+        "ir_map": irm,
+        "endpoints": eps,
+    }
+
+
+# =============================================================================
+# GOVERNANCE FINDINGS
+# =============================================================================
+
+def analyze_governance(adf_data, records, ir_checks, all_endpoints, token):
+    findings = []
+
+    failed = [r for r in records if r["status"] == "Connection Failed"]
+    if failed:
+        findings.append({
+            "cat": "Connectivity", "sev": "High",
+            "title": "Failed Linked Service Connections",
+            "cnt": len(failed),
+            "desc": (
+                f"{len(failed)} linked service(s) failed connectivity tests. "
+                "Review for misconfiguration or expired credentials."
+            ),
+            "save": "Reduced management overhead and security surface area",
+            "items": [
+                f"{r['adf_name']} / {r['linked_service_name']} "
+                f"(Error Code: {r['error_code']})"
+                for r in failed
+            ],
+        })
+
+    param_skipped = [
+        r for r in records
+        if r["status"] == "Skipped" and r["error_code"] == SKIP_REASON_PARAM
+    ]
+    if param_skipped:
+        type_counts = {}
+        for r in param_skipped:
+            pt = r.get("param_type", "unknown")
+            type_counts[pt] = type_counts.get(pt, 0) + 1
+        type_summary = ", ".join(
+            f"{v} {k}" for k, v in sorted(type_counts.items())
+        )
+        findings.append({
+            "cat": "Observability", "sev": "Low",
+            "title": "Parameterized Linked Services (Not Tested)",
+            "cnt": len(param_skipped),
+            "desc": (
+                f"{len(param_skipped)} linked service(s) were skipped because "
+                f"they require runtime parameters ({type_summary}). "
+                "These are not failures -- they use dynamic configuration. "
+                "Verify connectivity via pipeline test runs."
+            ),
+            "save": "Improved visibility into dynamic service health",
+            "items": [
+                f"{r['adf_name']} / {r['linked_service_name']} "
+                f"[{r.get('param_type','?')}]: {r.get('param_reason','')[:80]}"
+                for r in param_skipped
+            ],
+        })
+
+    # Unused IRs -- use data already fetched, no extra API call needed
+    for d in adf_data:
+        for irn, ir_detail in d["ir_map"].items():
+            is_ssis = ir_detail.get("is_ssis", False)
+            if irn not in d["used_irs"] and not is_ssis:
+                findings.append({
+                    "cat": "Cleanup", "sev": "High",
+                    "title": "Unused Integration Runtime",
+                    "cnt": 1,
+                    "desc": (
+                        f"Integration Runtime '{irn}' in "
+                        f"'{d['target']['data_factory_name']}' "
+                        "is not referenced by any linked service."
+                    ),
+                    "save": "Up to $0.25-$1.00/hour if Managed VNET Integration Runtime",
+                    "items": [
+                        f"{d['target']['data_factory_name']} / {irn} "
+                        f"({ir_disp(ir_detail.get('type',''))})"
+                    ],
+                })
+
+    hardcoded = [r for r in records if r.get("credential_risk") == "High"]
+    if hardcoded:
+        findings.append({
+            "cat": "Security", "sev": "High",
+            "title": "Secrets Not Stored in Key Vault",
+            "cnt": len(hardcoded),
+            "desc": (
+                f"{len(hardcoded)} linked service(s) have secrets stored "
+                "directly in Azure Data Factory instead of Azure Key Vault. "
+                "Migrate all secrets to Key Vault immediately."
+            ),
+            "save": "Compliance, audit trail, centralised secret rotation",
+            "items": [
+                f"{r['adf_name']} / {r['linked_service_name']} "
+                f"-- {r['credential_method']}"
+                for r in hardcoded
+            ],
+        })
+
+    sp = [r for r in records if r.get("credential_method") == "Service Principal"]
+    if sp:
+        findings.append({
+            "cat": "Security", "sev": "Medium",
+            "title": "Service Principal Authentication -- Verify Secret Storage",
+            "cnt": len(sp),
+            "desc": (
+                f"{len(sp)} linked service(s) use Service Principal authentication. "
+                "Verify the Service Principal secret is stored in Azure Key Vault."
+            ),
+            "save": "Reduced credential exposure risk",
+            "items": [
+                f"{r['adf_name']} / {r['linked_service_name']}" for r in sp
+            ],
+        })
+
+    unapproved = [
+        ep for ep in all_endpoints
+        if ep["status"].lower() not in ("approved", "")
+    ]
+    if unapproved:
+        findings.append({
+            "cat": "Network", "sev": "High",
+            "title": "Managed Private Endpoints Pending Approval",
+            "cnt": len(unapproved),
+            "desc": (
+                f"{len(unapproved)} managed private endpoint(s) are not yet "
+                "approved and may prevent pipeline connectivity."
+            ),
+            "save": "Prevent connectivity issues and pipeline failures",
+            "items": [
+                f"{ep['adf_name']} / {ep['endpoint_name']} "
+                f"(Status: {ep['status']})"
+                for ep in unapproved
+            ],
+        })
+
+    for ic in ir_checks:
+        if ic["ir_type"] == "SelfHosted" and ic["ls_count"] <= 1:
+            findings.append({
+                "cat": "Consolidation", "sev": "Low",
+                "title": "Low-Utilisation Self-Hosted Integration Runtime",
+                "cnt": 1,
+                "desc": (
+                    f"Self-Hosted IR '{ic['ir_name']}' in '{ic['adf_name']}' "
+                    f"serves only {ic['ls_count']} linked service(s). "
+                    "Consider consolidating with another Self-Hosted IR."
+                ),
+                "save": "Reduced VM hosting cost and maintenance overhead",
+                "items": [
+                    f"{ic['adf_name']} / {ic['ir_name']} "
+                    f"({ic['ls_count']} linked service(s))"
+                ],
+            })
+
+    for d in adf_data:
+        if not d["services"]:
+            findings.append({
+                "cat": "Cleanup", "sev": "Low",
+                "title": "Empty Data Factory",
+                "cnt": 1,
+                "desc": (
+                    f"'{d['target']['data_factory_name']}' has no linked services "
+                    "configured. Consider removing if no longer needed."
+                ),
+                "save": "Remove unused Azure resource to reduce cost",
+                "items": [d["target"]["data_factory_name"]],
+            })
+
+    findings.sort(
+        key=lambda f: {"High": 0, "Medium": 1, "Low": 2}.get(f["sev"], 9)
+    )
+    return findings
+
+
+# =============================================================================
+# HTML REPORT
+# =============================================================================
+
+def _js_safe(data):
+    """
+    Serialise to JSON and escape characters that can break inline HTML/JS.
+    Using <script type="application/json"> eliminates most injection risk,
+    but we still escape </script> sequences just in case.
+    """
+    s = json.dumps(data, ensure_ascii=True, default=str)
+    # Escape characters that are dangerous even inside type="application/json"
+    s = s.replace("&", r"\u0026")
+    s = s.replace("<", r"\u003c")
+    s = s.replace(">", r"\u003e")
+    s = s.replace("\u2028", r"\u2028")
+    s = s.replace("\u2029", r"\u2029")
+    return s
+
+
+def gen_html(records, path, ir_checks, findings, all_endpoints):
+    # ── Stats ──────────────────────────────────────────────────────────────
+    ta     = len({r["adf_name"] for r in records})
+    tl     = len(records)
+    ok     = sum(1 for r in records if r["status"] == "Connection Successful")
+    fl     = sum(1 for r in records if r["status"] == "Connection Failed")
+    sk_p   = sum(1 for r in records if r["status"] == "Skipped" and r["error_code"] == SKIP_REASON_PARAM)
+    sk_t   = sum(1 for r in records if r["status"] == "Skipped" and r["error_code"] == SKIP_REASON_TYPE)
+    g      = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    ckv    = sum(1 for r in records if "Key Vault"        in r.get("credential_method", ""))
+    cmi    = sum(1 for r in records if "Managed Identity" in r.get("credential_method", ""))
+    css    = sum(1 for r in records if "Hardcoded"        in r.get("credential_method", ""))
+    csp    = sum(1 for r in records if r.get("credential_method") == "Service Principal")
+    can    = sum(1 for r in records if r.get("credential_method") == "Anonymous")
+    cunk   = sum(1 for r in records if r.get("credential_risk") == "Unknown")
+    fh     = sum(1 for f in findings if f["sev"] == "High")
+    fm     = sum(1 for f in findings if f["sev"] == "Medium")
+    flow   = sum(1 for f in findings if f["sev"] == "Low")
+    pe_total   = len(all_endpoints)
+    pe_pending = sum(1 for ep in all_endpoints if ep["status"].lower() not in ("approved", ""))
+
+    shir_total  = 0
+    shir_online = 0
+    shir_offline = 0
+    for ic in ir_checks:
+        if ic.get("ir_type") != "SelfHosted":
+            continue
+        for n in ic.get("shir_nodes", []):
+            shir_total += 1
+            st = (n.get("status") or "").lower()
+            if st in ("online", "limited"):
+                shir_online += 1
+            elif st == "offline":
+                shir_offline += 1
+
+    # ── Safe JSON blobs ────────────────────────────────────────────────────
+    rj = _js_safe(records)
+    ij = _js_safe(ir_checks)
+    fj = _js_safe(findings)
+    ej = _js_safe(all_endpoints)
+
+    # ── Filter option helpers ──────────────────────────────────────────────
+    def opts(field, data):
+        vals = sorted(set(str(r.get(field, "")) for r in data if r.get(field)))
+        return "".join(
+            f'<option value="{html_lib.escape(v)}">{html_lib.escape(v)}</option>'
+            for v in vals
+        )
+
+    adf_o       = opts("adf_name", records)
+    st_o        = opts("status", records)
+    irt_o       = opts("ir_type", records)
+    cm_o        = opts("credential_method", records)
+    cr_o        = opts("credential_risk", records)
+    pt_o        = opts("param_type", [r for r in records if r.get("param_type") and r["param_type"] != "none"])
+    ir_adf_o    = opts("adf_name", ir_checks)
+    ir_type_o   = opts("ir_type_display", ir_checks)
+    ir_state_o  = opts("ir_state", ir_checks)
+    cr_type_o   = opts("linked_service_type", records)
+    cr_meth_o   = opts("credential_method", records)
+    cr_risk_o   = opts("credential_risk", records)
+    pe_adf_o    = opts("adf_name", all_endpoints)
+    pe_status_o = opts("status", all_endpoints)
+    pe_group_o  = opts("group_id", all_endpoints)
+    shir_ir_checks = [ic for ic in ir_checks if ic.get("ir_type") == "SelfHosted"]
+    shir_adf_o  = opts("adf_name", shir_ir_checks)
+
+    # ── JavaScript block (raw string — no f-string parsing, no brace escaping) ──
+    JS_BLOCK = r"""<script>
+/* ============================================================
+   LOAD DATA from application/json script tags
+============================================================ */
+var LS_DATA = JSON.parse(document.getElementById('ls_json').textContent);
+var IR_DATA = JSON.parse(document.getElementById('ir_json').textContent);
+var FN_DATA = JSON.parse(document.getElementById('fn_json').textContent);
+var EP_DATA = JSON.parse(document.getElementById('ep_json').textContent);
+
+/* ============================================================
+   FLATTEN SHIR NODES
+============================================================ */
+var ND_DATA = (function() {
+  var rows = [];
+  for (var i = 0; i < IR_DATA.length; i++) {
+    var ir = IR_DATA[i];
+    if (ir.ir_type !== 'SelfHosted') { continue; }
+    var nodes = ir.shir_nodes || [];
+    for (var j = 0; j < nodes.length; j++) {
+      var n = nodes[j];
+      rows.push({
+        adf_name:             ir.adf_name,
+        ir_name:              ir.ir_name,
+        node_name:            n.node_name            || '',
+        machine_name:         n.machine_name         || '',
+        ip_address:           n.ip_address           || '',
+        status:               n.status               || 'Unknown',
+        version:              n.version              || '',
+        os_type:              n.os_type              || '',
+        active_jobs:          n.active_jobs          != null ? n.active_jobs : 0,
+        max_concurrent_jobs:  n.max_concurrent_jobs  || 'N/A',
+        is_active_dispatcher: n.is_active_dispatcher || false,
+        last_heartbeat:       n.last_heartbeat       || ''
+      });
+    }
+  }
+  return rows;
+})();
+
+/* ============================================================
+   TAB SWITCHING
+============================================================ */
+(function() {
+  var btns = document.querySelectorAll('.tab-btn');
+  for (var i = 0; i < btns.length; i++) {
+    btns[i].addEventListener('click', function() {
+      var target = this.getAttribute('data-tab');
+      document.querySelectorAll('.tab-btn').forEach(function(b) { b.classList.remove('active'); });
+      document.querySelectorAll('.tab-panel').forEach(function(p) { p.classList.remove('active'); });
+      this.classList.add('active');
+      var panel = document.getElementById(target);
+      if (panel) { panel.classList.add('active'); }
+    });
+  }
+})();
+
+/* ============================================================
+   HELPERS
+============================================================ */
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function stripHtml(h) {
+  var d = document.createElement('div');
+  d.innerHTML = h;
+  return d.textContent || d.innerText || '';
+}
+function statusTag(s, ec) {
+  if (s === 'Connection Successful') return '<span class="tag t-ok">Successful</span>';
+  if (s === 'Connection Failed')     return '<span class="tag t-fl">Failed</span>';
+  if (s === 'Skipped' && ec === 'PARAMETERIZED') return '<span class="tag t-pr">Parameterized</span>';
+  if (s === 'Skipped') return '<span class="tag t-sk">Skipped</span>';
+  return '<span class="tag t-sk">' + esc(s) + '</span>';
+}
+function paramTypeBadge(pt) {
+  if (!pt || pt === 'none') return '<span style="color:#94a3b8;font-size:11px">&mdash;</span>';
+  var labels = {
+    expression: 'Expression', ls_parameters: 'LS Parameters',
+    dataset_ref: 'Dataset Reference', description_hint: 'Description Hint',
+    incomplete_value: 'Placeholder Value'
+  };
+  return '<span class="pm-badge">' + (labels[pt] || esc(pt)) + '</span>';
+}
+function riskTag(r) {
+  var m = { Low:'r-low', Medium:'r-med', High:'r-high', None:'r-none', Unknown:'r-unk' };
+  return '<span class="tag ' + (m[r] || 'r-unk') + '">' + esc(r) + '</span>';
+}
+function sevTag(s) {
+  var m = { High:'s-high', Medium:'s-med', Low:'s-low' };
+  return '<span class="tag ' + (m[s] || 's-low') + '">' + esc(s) + '</span>';
+}
+function epStatusTag(s) {
+  var l = (s || '').toLowerCase();
+  var cl = l === 'approved' ? 'pe-ok'
+         : (l === 'pending' || l === 'disconnected') ? 'pe-bad' : 'pe-oth';
+  return '<span class="tag ' + cl + '">' + esc(s) + '</span>';
+}
+function nodeStatusTag(s) {
+  var l = (s || '').toLowerCase();
+  var cl = (l === 'online' || l === 'limited') ? 'nd-ok'
+         : l === 'offline' ? 'nd-off' : 'nd-un';
+  return '<span class="tag ' + cl + '">' + esc(s || 'Unknown') + '</span>';
+}
+function truncCell(s) {
+  return '<span class="ecl" title="' + esc(s) + '">' + esc(s) + '</span>';
+}
+
+/* ============================================================
+   TABLE ENGINE
+============================================================ */
+var TABLES = {};
+var FILTER_CONFIG = {
+  ls: [['f_ls_adf',0],['f_ls_st',7],['f_ls_irt',6],['f_ls_cm',11],['f_ls_cr',12],['f_ls_pt',8]],
+  ir: [['f_ir_adf',0],['f_ir_type',2],['f_ir_state',3]],
+  cr: [['f_cr_adf',0],['f_cr_type',2],['f_cr_meth',3],['f_cr_risk',4]],
+  pm: [['f_pm_adf',0],['f_pm_pt',3]],
+  pe: [['f_pe_adf',0],['f_pe_st',4],['f_pe_grp',3]],
+  nd: [['f_nd_adf',0],['f_nd_ir',1],['f_nd_st',5]]
+};
+
+function initTable(key, tbodyId, rawRows, headers, pgId, pageSize) {
+  TABLES[key] = {
+    key: key, tbodyId: tbodyId, rawRows: rawRows, headers: headers, pgId: pgId,
+    ps: pageSize || 25, page: 1, sortCol: 0, sortDir: 'asc',
+    query: '', colFilters: {}, filtered: []
+  };
+  renderTable(key);
+}
+
+function sortTable(key, col) {
+  var t = TABLES[key]; if (!t) return;
+  t.sortDir = (t.sortCol === col && t.sortDir === 'asc') ? 'desc' : 'asc';
+  t.sortCol = col; t.page = 1; renderTable(key);
+}
+
+function renderTable(key) {
+  var t = TABLES[key]; if (!t) return;
+  var q = (t.query || '').toLowerCase();
+  t.filtered = [];
+  for (var ri = 0; ri < t.rawRows.length; ri++) {
+    var row = t.rawRows[ri], pass = true;
+    for (var cIdx in t.colFilters) {
+      var fv = t.colFilters[cIdx];
+      if (fv && stripHtml(String(row[cIdx] == null ? '' : row[cIdx])).toLowerCase().indexOf(fv.toLowerCase()) < 0) {
+        pass = false; break;
+      }
+    }
+    if (!pass) continue;
+    if (q) {
+      var found = false;
+      for (var ci = 0; ci < row.length; ci++) {
+        if (stripHtml(String(row[ci] == null ? '' : row[ci])).toLowerCase().indexOf(q) >= 0) {
+          found = true; break;
+        }
+      }
+      if (!found) continue;
+    }
+    t.filtered.push(row);
+  }
+  var sc = t.sortCol, sd = t.sortDir;
+  t.filtered.sort(function(a, b) {
+    var av = stripHtml(String(a[sc] == null ? '' : a[sc])).toLowerCase();
+    var bv = stripHtml(String(b[sc] == null ? '' : b[sc])).toLowerCase();
+    var n1 = parseFloat(av), n2 = parseFloat(bv);
+    var cmp = (!isNaN(n1) && !isNaN(n2)) ? (n1 - n2) : (av < bv ? -1 : av > bv ? 1 : 0);
+    return sd === 'asc' ? cmp : -cmp;
+  });
+  var total = t.filtered.length;
+  var maxP = Math.max(1, Math.ceil(total / t.ps));
+  if (t.page > maxP) t.page = maxP;
+  if (t.page < 1) t.page = 1;
+  var start = (t.page - 1) * t.ps;
+  var end = Math.min(start + t.ps, total);
+  var slice = t.filtered.slice(start, end);
+  var tbody = document.getElementById(t.tbodyId);
+  if (!tbody) return;
+  if (slice.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="' + t.headers.length +
+      '" style="text-align:center;color:#94a3b8;padding:32px;font-size:14px">' +
+      'No records match the current filters.</td></tr>';
+  } else {
+    var html = '';
+    for (var r = 0; r < slice.length; r++) {
+      html += '<tr>';
+      for (var c = 0; c < slice[r].length; c++) {
+        html += '<td>' + String(slice[r][c] == null ? '' : slice[r][c]) + '</td>';
+      }
+      html += '</tr>';
+    }
+    tbody.innerHTML = html;
+  }
+  var tbl = document.getElementById('t_' + key);
+  if (tbl) {
+    var ths = tbl.querySelectorAll('thead th');
+    for (var i = 0; i < ths.length; i++) {
+      ths[i].classList.remove('asc', 'desc');
+      if (i === t.sortCol) ths[i].classList.add(t.sortDir);
+    }
+  }
+  renderPagination(key, total, maxP, start, end);
+}
+
+function renderPagination(key, total, maxP, start, end) {
+  var t = TABLES[key];
+  if (!t) return;
+  var pg = document.getElementById(t.pgId);
+  if (!pg) return;
+
+  var html =
+    '<span class="pi">' +
+    (total === 0 ? 'No records' : (start + 1) + '-' + end + ' of ' + total + ' records') +
+    '</span>';
+
+  html += '<button ' + (t.page <= 1 ? 'disabled' : '') +
+    ' onclick="goPage(\'' + key + '\',1)">First</button>';
+  html += '<button ' + (t.page <= 1 ? 'disabled' : '') +
+    ' onclick="goPage(\'' + key + '\',' + (t.page - 1) + ')">Prev</button>';
+
+  var pages = [];
+  if (maxP <= 9) {
+    for (var i = 1; i <= maxP; i++) { pages.push(i); }
+  } else {
+    pages.push(1);
+    if (t.page > 4) { pages.push('...'); }
+    var lo = Math.max(2, t.page - 2);
+    var hi = Math.min(maxP - 1, t.page + 2);
+    for (var i = lo; i <= hi; i++) { pages.push(i); }
+    if (t.page < maxP - 3) { pages.push('...'); }
+    pages.push(maxP);
+  }
+
+  for (var i = 0; i < pages.length; i++) {
+    if (pages[i] === '...') {
+      html += '<button disabled>...</button>';
+    } else {
+      html += '<button class="' + (pages[i] === t.page ? 'cur' : '') +
+        '" onclick="goPage(\'' + key + '\',' + pages[i] + ')">' + pages[i] + '</button>';
+    }
+  }
+
+  html += '<button ' + (t.page >= maxP ? 'disabled' : '') +
+    ' onclick="goPage(\'' + key + '\',' + (t.page + 1) + ')">Next</button>';
+  html += '<button ' + (t.page >= maxP ? 'disabled' : '') +
+    ' onclick="goPage(\'' + key + '\',' + maxP + ')">Last</button>';
+
+  pg.innerHTML = html;
+}
+
+function goPage(key, page) {
+  var t = TABLES[key]; if (!t) return;
+  t.page = page; renderTable(key);
+}
+
+function doSearch(key, val) {
+  var t = TABLES[key]; if (!t) return;
+  t.query = val; t.page = 1; renderTable(key);
+}
+
+function changePageSize(key, val) {
+  var t = TABLES[key]; if (!t) return;
+  t.ps = parseInt(val, 10) || 25; t.page = 1; renderTable(key);
+}
+
+function applyFilter(key) {
+  var t = TABLES[key]; if (!t) return;
+  t.colFilters = {};
+  var cfg = FILTER_CONFIG[key] || [];
+  for (var i = 0; i < cfg.length; i++) {
+    var el = document.getElementById(cfg[i][0]);
+    if (el && el.value) { t.colFilters[cfg[i][1]] = el.value; }
+  }
+  t.page = 1; renderTable(key);
+}
+
+function resetFilter(key) {
+  var t = TABLES[key]; if (!t) return;
+  t.colFilters = {}; t.query = ''; t.page = 1;
+  var cfg = FILTER_CONFIG[key] || [];
+  for (var i = 0; i < cfg.length; i++) {
+    var el = document.getElementById(cfg[i][0]);
+    if (el) { el.value = ''; }
+  }
+  var sEl = document.getElementById('s_' + key);
+  if (sEl) { sEl.value = ''; }
+  renderTable(key);
+}
+
+/* ============================================================
+   CSV EXPORT
+============================================================ */
+function csvQuote(s) {
+  s = String(s == null ? '' : s);
+  if (s.indexOf(',') >= 0 || s.indexOf('"') >= 0 || s.indexOf('\n') >= 0) {
+    return '"' + s.replace(/"/g, '""') + '"';
+  }
+  return s;
+}
+
+function exportCSV(key, filename) {
+  var t = TABLES[key]; if (!t) return;
+  var lines = [t.headers.map(csvQuote).join(',')];
+  for (var r = 0; r < t.filtered.length; r++) {
+    var cols = [];
+    for (var c = 0; c < t.filtered[r].length; c++) {
+      cols.push(csvQuote(stripHtml(String(t.filtered[r][c] == null ? '' : t.filtered[r][c]))));
+    }
+    lines.push(cols.join(','));
+  }
+  var blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(function() { URL.revokeObjectURL(a.href); }, 500);
+}
+
+/* ============================================================
+   BUILD TABLE ROW ARRAYS
+============================================================ */
+var lsRows = LS_DATA.map(function(r) {
+  return [
+    esc(r.adf_name), esc(r.resource_group), esc(r.subscription_name),
+    '<strong>' + esc(r.linked_service_name) + '</strong>',
+    esc(r.linked_service_type), esc(r.ir_name), esc(r.ir_type),
+    statusTag(r.status, r.error_code),
+    paramTypeBadge(r.is_parameterized ? (r.param_type || 'none') : 'none'),
+    '<span class="ec">' + esc(r.error_code || 'N/A') + '</span>',
+    truncCell(r.error_details || ''),
+    esc(r.credential_method), riskTag(r.credential_risk)
+  ];
+});
+
+var irRows = IR_DATA.map(function(r) {
+  return [
+    esc(r.adf_name), esc(r.ir_name), esc(r.ir_type_display), esc(r.ir_state),
+    r.ls_count, esc(r.action_taken),
+    r.readiness_wait != null ? r.readiness_wait + 's' : 'N/A',
+    truncCell(r.details || '')
+  ];
+});
+
+var crRows = LS_DATA.map(function(r) {
+  return [
+    esc(r.adf_name),
+    '<strong>' + esc(r.linked_service_name) + '</strong>',
+    esc(r.linked_service_type), esc(r.credential_method),
+    riskTag(r.credential_risk), truncCell(r.credential_details || '')
+  ];
+});
+
+var pmRows = LS_DATA.filter(function(r) { return r.is_parameterized; }).map(function(r) {
+  var detail = (r.param_reason || '') +
+    (r.param_locations ? ' | Locations: ' + r.param_locations : '');
+  return [
+    esc(r.adf_name),
+    '<strong>' + esc(r.linked_service_name) + '</strong>',
+    esc(r.linked_service_type), paramTypeBadge(r.param_type),
+    esc(r.credential_method), riskTag(r.credential_risk), truncCell(detail)
+  ];
+});
+
+var peRows = EP_DATA.map(function(r) {
+  return [
+    esc(r.adf_name), esc(r.vnet_name), esc(r.endpoint_name), esc(r.group_id),
+    epStatusTag(r.status), esc(r.provisioning_state),
+    truncCell(r.fqdns || ''), truncCell(r.description || '')
+  ];
+});
+
+var ndRows = ND_DATA.map(function(r) {
+  return [
+    esc(r.adf_name), esc(r.ir_name), esc(r.node_name), esc(r.machine_name),
+    esc(r.ip_address), nodeStatusTag(r.status), esc(r.version), esc(r.os_type),
+    r.active_jobs != null ? r.active_jobs : 0,
+    r.max_concurrent_jobs || 'N/A',
+    r.is_active_dispatcher
+      ? '<span class="tag t-ok">Yes</span>'
+      : '<span class="tag t-na">No</span>',
+    truncCell(r.last_heartbeat || '')
+  ];
+});
+
+/* ============================================================
+   INITIALISE ALL TABLES
+============================================================ */
+initTable('ls', 'tb_ls', lsRows,
+  ['Data Factory','Resource Group','Subscription','Linked Service Name',
+   'Linked Service Type','Integration Runtime','IR Type','Connection Status',
+   'Param Type','Error Code','Error Details','Credential Method','Risk Level'],
+  'p_ls', 25);
+
+initTable('ir', 'tb_ir', irRows,
+  ['Data Factory','Integration Runtime Name','Type','State',
+   'Linked Services Count','Action Taken','Readiness Wait (sec)','Details'],
+  'p_ir', 15);
+
+initTable('cr', 'tb_cr', crRows,
+  ['Data Factory','Linked Service Name','Linked Service Type',
+   'Credential Method','Risk Level','Details'],
+  'p_cr', 25);
+
+initTable('pm', 'tb_pm', pmRows,
+  ['Data Factory','Linked Service Name','Linked Service Type',
+   'Parameterization Type','Credential Method','Risk Level',
+   'Reason / Parameter Locations'],
+  'p_pm', 25);
+
+initTable('pe', 'tb_pe', peRows,
+  ['Data Factory','Managed Virtual Network','Endpoint Name','Group ID',
+   'Approval Status','Provisioning State','Fully Qualified Domain Names','Description'],
+  'p_pe', 25);
+
+initTable('nd', 'tb_nd', ndRows,
+  ['Data Factory','SHIR Name','Node Name','Machine Name','IP Address',
+   'Node Status','Version','OS Type','Active Jobs','Max Concurrent Jobs',
+   'Active Dispatcher','Last Heartbeat'],
+  'p_nd', 25);
+
+/* Populate SHIR node filter dropdowns dynamically */
+(function() {
+  var irNames = {}, statuses = {};
+  for (var i = 0; i < ND_DATA.length; i++) {
+    statuses[ND_DATA[i].status || 'Unknown'] = true;
+    if (ND_DATA[i].ir_name) irNames[ND_DATA[i].ir_name] = true;
+  }
+  var selSt = document.getElementById('f_nd_st');
+  if (selSt) {
+    Object.keys(statuses).sort().forEach(function(s) {
+      var o = document.createElement('option');
+      o.value = s; o.textContent = s; selSt.appendChild(o);
+    });
+  }
+  var selIr = document.getElementById('f_nd_ir');
+  if (selIr) {
+    Object.keys(irNames).sort().forEach(function(s) {
+      var o = document.createElement('option');
+      o.value = s; o.textContent = s; selIr.appendChild(o);
+    });
+  }
+})();
+
+/* ============================================================
+   GOVERNANCE FINDINGS
+============================================================ */
+(function() {
+  var container = document.getElementById('findingsBody');
+  if (!container) return;
+  if (!FN_DATA || FN_DATA.length === 0) {
+    container.innerHTML =
+      '<p style="color:#059669;padding:16px 0;font-size:14px;font-weight:600">' +
+      'No governance findings identified. All checks passed.</p>';
+    return;
+  }
+  for (var i = 0; i < FN_DATA.length; i++) {
+    var f = FN_DATA[i], items = '';
+    if (f.items && f.items.length) {
+      var ih = '', maxShow = Math.min(f.items.length, 20);
+      for (var j = 0; j < maxShow; j++) {
+        if (j > 0) ih += '<br/>';
+        ih += '- ' + esc(f.items[j]);
+      }
+      if (f.items.length > 20)
+        ih += '<br/><em style="color:#94a3b8">... and ' +
+              (f.items.length - 20) + ' more item(s)</em>';
+      items = '<div class="items">' + ih + '</div>';
+    }
+    var div = document.createElement('div');
+    div.className = 'opt';
+    div.innerHTML =
+      '<div class="oh">' +
+        '<div class="ob">' +
+          '<h3>' + esc(f.title) +
+            ' <span class="ct">' + esc(f.cat) + '</span>' +
+            ' <span style="font-size:12px;color:#64748b;font-weight:400">(' +
+            (f.cnt || 0) + ' item(s))</span>' +
+          '</h3>' +
+          '<p>' + esc(f.desc) + '</p>' +
+          '<div class="sv">Potential Value: ' + esc(f.save) + '</div>' +
+        '</div>' +
+        '<div style="flex-shrink:0">' + sevTag(f.sev) + '</div>' +
+      '</div>' + items;
+    container.appendChild(div);
+  }
+})();
+</script>"""
+
+    # ── HTML body (f-string — Python vars only, all JS moved out) ─────────
+    html_body = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>Azure Data Factory Governance Report</title>
+<style>
+*,*::before,*::after{{box-sizing:border-box;-webkit-font-smoothing:antialiased}}
+html,body{{margin:0;padding:0}}
+body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:13px;line-height:1.5;background:#f0f2f5;color:#111827}}
+.wrap{{max-width:1920px;margin:0 auto;padding:28px 24px}}
+.hdr{{background:linear-gradient(135deg,#0f172a 0%,#1e293b 60%,#1d4ed8 100%);color:#fff;padding:32px 40px;border-radius:16px;margin-bottom:24px;box-shadow:0 8px 32px rgba(15,23,42,.22)}}
+.hdr h1{{font-size:24px;font-weight:700;margin:0 0 6px;letter-spacing:-.5px}}
+.hdr .sub{{font-size:13px;color:#94a3b8;margin:0 0 4px}}
+.hdr .gen{{font-size:11px;color:#64748b;margin:0}}
+.cards{{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:14px;margin-bottom:24px}}
+.crd{{background:#fff;border:1px solid #e2e5ea;border-radius:12px;padding:18px 12px;text-align:center;transition:all .2s;box-shadow:0 1px 3px rgba(0,0,0,.04)}}
+.crd:hover{{transform:translateY(-2px);box-shadow:0 6px 20px rgba(0,0,0,.08)}}
+.crd .v{{font-size:30px;font-weight:700;line-height:1;letter-spacing:-.5px}}
+.crd .l{{font-size:10px;color:#64748b;text-transform:uppercase;letter-spacing:.8px;margin-top:8px;font-weight:600}}
+.c-adf .v{{color:#4f46e5}}.c-ls .v{{color:#374151}}.c-ok .v{{color:#059669}}
+.c-fl .v{{color:#dc2626}}.c-sp2 .v{{color:#7c3aed}}.c-st .v{{color:#6b7280}}
+.c-kv .v{{color:#059669}}.c-mi .v{{color:#0284c7}}.c-hc .v{{color:#dc2626}}
+.c-sp .v{{color:#d97706}}.c-an .v{{color:#64748b}}.c-uk .v{{color:#b45309}}
+.c-pe .v{{color:#0284c7}}.c-pp .v{{color:#dc2626}}
+.c-fh .v{{color:#dc2626}}.c-fm .v{{color:#d97706}}.c-flow .v{{color:#64748b}}
+.c-shir .v{{color:#7c3aed}}.c-shon .v{{color:#059669}}.c-shoff .v{{color:#dc2626}}
+.tab-bar{{display:flex;border-bottom:2px solid #e2e5ea;flex-wrap:wrap;background:#fff;border-radius:14px 14px 0 0;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.04)}}
+.tab-btn{{padding:14px 22px;font-size:13px;font-weight:600;color:#64748b;cursor:pointer;border:none;background:transparent;border-bottom:3px solid transparent;margin-bottom:-2px;transition:all .15s;white-space:nowrap;user-select:none}}
+.tab-btn:hover{{color:#4f46e5;background:#f8fafc}}
+.tab-btn.active{{color:#4f46e5;border-bottom-color:#4f46e5;background:#f8fafc}}
+.tab-count{{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:18px;padding:0 6px;border-radius:10px;font-size:10px;font-weight:700;margin-left:6px;background:#e2e5ea;color:#475569}}
+.tab-btn.active .tab-count{{background:#4f46e5;color:#fff}}
+.tab-panel{{display:none;background:#fff;border:1px solid #e2e5ea;border-top:none;border-radius:0 0 14px 14px;padding:24px;margin-bottom:18px;box-shadow:0 1px 4px rgba(0,0,0,.04)}}
+.tab-panel.active{{display:block}}
+.flt{{display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap;align-items:center}}
+.flt select{{padding:7px 30px 7px 12px;border:1px solid #e2e5ea;border-radius:8px;font-size:12px;color:#111827;background:#fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath fill='%2364748b' d='M0 0l5 6 5-6z'/%3E%3C/svg%3E") no-repeat right 10px center;-webkit-appearance:none;appearance:none;min-width:150px;font-weight:500;cursor:pointer}}
+.flt select:focus{{outline:none;border-color:#4f46e5;box-shadow:0 0 0 3px rgba(79,70,229,.12)}}
+.flt .rst{{padding:7px 16px;border:1px solid #e2e5ea;border-radius:8px;font-size:12px;background:#fff;cursor:pointer;color:#64748b;font-weight:500;transition:all .15s}}
+.flt .rst:hover{{background:#f1f5f9;color:#111827}}
+.tag{{display:inline-flex;align-items:center;padding:4px 10px;border-radius:8px;font-size:11px;font-weight:600;white-space:nowrap;letter-spacing:.15px;line-height:1.3}}
+.t-ok{{background:#ecfdf5;color:#065f46;border:1px solid #6ee7b7}}
+.t-fl{{background:#fff1f2;color:#9f1239;border:1px solid #fda4af}}
+.t-sk{{background:#fffbeb;color:#92400e;border:1px solid #fcd34d}}
+.t-pr{{background:#f5f3ff;color:#5b21b6;border:1px solid #c4b5fd}}
+.t-na{{background:#f8fafc;color:#475569;border:1px solid #e2e8f0}}
+.r-low{{background:#ecfdf5;color:#065f46;border:1px solid #6ee7b7}}
+.r-med{{background:#fffbeb;color:#92400e;border:1px solid #fcd34d}}
+.r-high{{background:#fff1f2;color:#9f1239;border:1px solid #fda4af}}
+.r-none{{background:#f8fafc;color:#475569;border:1px solid #e2e8f0}}
+.r-unk{{background:#fffbeb;color:#92400e;border:1px solid #fcd34d}}
+.s-high{{background:#fff1f2;color:#9f1239;border:1px solid #fda4af}}
+.s-med{{background:#fffbeb;color:#92400e;border:1px solid #fcd34d}}
+.s-low{{background:#f8fafc;color:#475569;border:1px solid #e2e8f0}}
+.pe-ok{{background:#ecfdf5;color:#065f46;border:1px solid #6ee7b7}}
+.pe-bad{{background:#fff1f2;color:#9f1239;border:1px solid #fda4af}}
+.pe-oth{{background:#fffbeb;color:#92400e;border:1px solid #fcd34d}}
+.pm-badge{{display:inline-flex;align-items:center;padding:3px 9px;border-radius:6px;font-size:10px;font-weight:700;background:#f5f3ff;color:#5b21b6;border:1px solid #c4b5fd}}
+.nd-ok{{background:#ecfdf5;color:#065f46;border:1px solid #6ee7b7}}
+.nd-off{{background:#fff1f2;color:#9f1239;border:1px solid #fda4af}}
+.nd-un{{background:#fffbeb;color:#92400e;border:1px solid #fcd34d}}
+.ec{{font-family:Consolas,'Courier New',monospace;font-size:11px;background:#f1f5f9;padding:3px 8px;border-radius:6px;color:#334155;border:1px solid #e2e8f0}}
+.tw{{overflow-x:auto;border-radius:8px}}
+table.dt{{width:100%;border-collapse:collapse;font-size:12.5px}}
+table.dt thead th{{font-size:10.5px;text-transform:uppercase;letter-spacing:.5px;padding:12px 10px;white-space:nowrap;font-weight:700;color:#64748b;background:#f8fafc;border-bottom:2px solid #e2e5ea;position:sticky;top:0;z-index:5;text-align:left;cursor:pointer;user-select:none}}
+table.dt thead th:hover{{color:#4f46e5;background:#f0f4ff}}
+table.dt thead th.asc::after{{content:' \\25B2';font-size:9px;color:#4f46e5}}
+table.dt thead th.desc::after{{content:' \\25BC';font-size:9px;color:#4f46e5}}
+table.dt tbody td{{vertical-align:middle;padding:9px 10px;border-bottom:1px solid #f1f5f9;line-height:1.5;max-width:320px}}
+table.dt tbody tr:hover td{{background:#f0f4ff}}
+table.dt tbody tr:nth-child(even) td{{background:#fafbfc}}
+table.dt tbody tr:nth-child(even):hover td{{background:#eef2ff}}
+.tc{{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px}}
+.tc input[type=text]{{padding:7px 14px;border:1px solid #e2e5ea;border-radius:8px;font-size:12.5px;width:280px;color:#111827;background:#fff}}
+.tc input[type=text]:focus{{outline:none;border-color:#4f46e5;box-shadow:0 0 0 3px rgba(79,70,229,.1)}}
+.btn-export{{padding:7px 18px;background:#4f46e5;color:#fff;border:none;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;transition:all .15s}}
+.btn-export:hover{{background:#4338ca;transform:translateY(-1px);box-shadow:0 4px 12px rgba(79,70,229,.3)}}
+.pg{{display:flex;gap:4px;justify-content:center;align-items:center;margin-top:16px;flex-wrap:wrap}}
+.pg button{{padding:6px 12px;border:1px solid #e2e5ea;border-radius:8px;background:#fff;font-size:12px;cursor:pointer;color:#374151;font-weight:500;transition:all .15s;min-width:34px}}
+.pg button:hover:not(:disabled):not(.cur){{background:#f0f4ff;border-color:#c7d2fe;color:#4f46e5}}
+.pg button.cur{{background:#4f46e5;color:#fff;border-color:#4f46e5;cursor:default}}
+.pg button:disabled{{opacity:.35;cursor:default}}
+.pg .pi{{font-size:12px;color:#64748b;margin:0 8px;font-weight:500}}
+.ecl{{max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:#64748b;cursor:help;display:block}}
+.notice{{font-size:13px;color:#1e40af;padding:14px 18px;background:#eff6ff;border-radius:10px;border:1px solid #bfdbfe;margin-bottom:16px;line-height:1.7}}
+.opt{{background:#fff;border:1px solid #e2e5ea;border-radius:12px;padding:20px 24px;margin-bottom:12px;transition:all .2s}}
+.opt:hover{{box-shadow:0 4px 16px rgba(0,0,0,.07);transform:translateY(-1px)}}
+.opt h3{{font-size:14px;font-weight:700;margin:0 0 8px;display:flex;align-items:center;gap:10px;color:#0f172a;flex-wrap:wrap}}
+.opt p{{font-size:13px;color:#4b5563;margin:0 0 10px;line-height:1.6}}
+.opt .sv{{font-size:12px;color:#059669;font-weight:700}}
+.opt .items{{font-size:11.5px;color:#64748b;max-height:140px;overflow-y:auto;margin-top:10px;padding:10px 14px;background:#f8fafc;border-radius:8px;border:1px solid #e2e8f0;line-height:1.9}}
+.ct{{font-size:10px;padding:3px 9px;background:#f1f5f9;color:#475569;border-radius:6px;font-weight:600;letter-spacing:.3px;text-transform:uppercase}}
+.oh{{display:flex;justify-content:space-between;align-items:flex-start;gap:14px}}
+.ob{{flex:1;min-width:0}}
+.foot{{text-align:center;padding:32px;font-size:12px;color:#94a3b8;border-top:1px solid #e2e5ea;margin-top:8px}}
+@media(max-width:768px){{
+  .cards{{grid-template-columns:repeat(2,1fr)}}
+  .wrap{{padding:14px}}
+  .hdr{{padding:24px}}
+  .tab-panel{{padding:14px}}
+  .tc{{flex-direction:column;align-items:flex-start}}
+  .tc input[type=text]{{width:100%}}
+  .tab-bar{{overflow-x:auto}}
+}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<!-- HEADER -->
+<div class="hdr">
+  <h1>Azure Data Factory Governance Report</h1>
+  <p class="sub">Connectivity testing &middot; Credential audit &middot; Managed private endpoints &middot; Governance analysis &middot; Self-Hosted IR node health</p>
+  <p class="gen">Generated: {g}</p>
+</div>
+
+<!-- SUMMARY CARDS -->
+<div class="cards">
+  <div class="crd c-adf"><div class="v">{ta}</div><div class="l">Data Factories</div></div>
+  <div class="crd c-ls"><div class="v">{tl}</div><div class="l">Linked Services</div></div>
+  <div class="crd c-ok"><div class="v">{ok}</div><div class="l">Successful</div></div>
+  <div class="crd c-fl"><div class="v">{fl}</div><div class="l">Failed</div></div>
+  <div class="crd c-sp2"><div class="v">{sk_p}</div><div class="l">Parameterized</div></div>
+  <div class="crd c-st"><div class="v">{sk_t}</div><div class="l">Type Skipped</div></div>
+  <div class="crd c-kv"><div class="v">{ckv}</div><div class="l">Key Vault</div></div>
+  <div class="crd c-mi"><div class="v">{cmi}</div><div class="l">Managed Identity</div></div>
+  <div class="crd c-hc"><div class="v">{css}</div><div class="l">Hardcoded</div></div>
+  <div class="crd c-sp"><div class="v">{csp}</div><div class="l">Service Principal</div></div>
+  <div class="crd c-an"><div class="v">{can}</div><div class="l">Anonymous</div></div>
+  <div class="crd c-uk"><div class="v">{cunk}</div><div class="l">Unknown Cred</div></div>
+  <div class="crd c-pe"><div class="v">{pe_total}</div><div class="l">Private Endpoints</div></div>
+  <div class="crd c-pp"><div class="v">{pe_pending}</div><div class="l">Pending Approval</div></div>
+  <div class="crd c-shir"><div class="v">{shir_total}</div><div class="l">SHIR Nodes</div></div>
+  <div class="crd c-shon"><div class="v">{shir_online}</div><div class="l">Nodes Online</div></div>
+  <div class="crd c-shoff"><div class="v">{shir_offline}</div><div class="l">Nodes Offline</div></div>
+  <div class="crd c-fh"><div class="v">{fh}</div><div class="l">High Findings</div></div>
+  <div class="crd c-fm"><div class="v">{fm}</div><div class="l">Medium Findings</div></div>
+  <div class="crd c-flow"><div class="v">{flow}</div><div class="l">Low Findings</div></div>
+</div>
+
+<!-- JSON DATA BLOBS (safe injection via application/json scripts) -->
+<script id="ls_json" type="application/json">{rj}</script>
+<script id="ir_json" type="application/json">{ij}</script>
+<script id="fn_json" type="application/json">{fj}</script>
+<script id="ep_json" type="application/json">{ej}</script>
+
+<!-- TAB BAR -->
+<div class="tab-bar">
+  <button class="tab-btn active" data-tab="tab-ls">Linked Services <span class="tab-count">{tl}</span></button>
+  <button class="tab-btn" data-tab="tab-shir">SHIR Nodes <span class="tab-count">{shir_total}</span></button>
+  <button class="tab-btn" data-tab="tab-ir">Integration Runtimes <span class="tab-count">{len(ir_checks)}</span></button>
+  <button class="tab-btn" data-tab="tab-cr">Credential Audit <span class="tab-count">{tl}</span></button>
+  <button class="tab-btn" data-tab="tab-pm">Parameterized <span class="tab-count">{sk_p}</span></button>
+  <button class="tab-btn" data-tab="tab-pe">Private Endpoints <span class="tab-count">{pe_total}</span></button>
+  <button class="tab-btn" data-tab="tab-fn">Governance Findings <span class="tab-count">{len(findings)}</span></button>
+</div>
+
+<!-- TAB: Linked Services -->
+<div class="tab-panel active" id="tab-ls">
+  <div class="flt">
+    <select id="f_ls_adf" onchange="applyFilter('ls')"><option value="">All Data Factories</option>{adf_o}</select>
+    <select id="f_ls_st"  onchange="applyFilter('ls')"><option value="">All Statuses</option>{st_o}</select>
+    <select id="f_ls_irt" onchange="applyFilter('ls')"><option value="">All IR Types</option>{irt_o}</select>
+    <select id="f_ls_cm"  onchange="applyFilter('ls')"><option value="">All Credential Methods</option>{cm_o}</select>
+    <select id="f_ls_cr"  onchange="applyFilter('ls')"><option value="">All Risk Levels</option>{cr_o}</select>
+    <select id="f_ls_pt"  onchange="applyFilter('ls')"><option value="">All Param Types</option>{pt_o}</select>
+    <select onchange="changePageSize('ls',this.value)">
+      <option value="25" selected>25 per page</option>
+      <option value="50">50 per page</option>
+      <option value="100">100 per page</option>
+      <option value="250">250 per page</option>
+    </select>
+    <button class="rst" onclick="resetFilter('ls')">Reset</button>
+  </div>
+  <div class="tc">
+    <input type="text" id="s_ls" placeholder="Search linked services..." oninput="doSearch('ls',this.value)"/>
+    <button class="btn-export" onclick="exportCSV('ls','Linked_Services.csv')">Export CSV</button>
+  </div>
+  <div class="tw">
+    <table id="t_ls" class="dt"><thead><tr>
+      <th onclick="sortTable('ls',0)">Data Factory</th>
+      <th onclick="sortTable('ls',1)">Resource Group</th>
+      <th onclick="sortTable('ls',2)">Subscription</th>
+      <th onclick="sortTable('ls',3)">Linked Service Name</th>
+      <th onclick="sortTable('ls',4)">Linked Service Type</th>
+      <th onclick="sortTable('ls',5)">Integration Runtime</th>
+      <th onclick="sortTable('ls',6)">IR Type</th>
+      <th onclick="sortTable('ls',7)">Connection Status</th>
+      <th onclick="sortTable('ls',8)">Param Type</th>
+      <th onclick="sortTable('ls',9)">Error Code</th>
+      <th onclick="sortTable('ls',10)">Error Details</th>
+      <th onclick="sortTable('ls',11)">Credential Method</th>
+      <th onclick="sortTable('ls',12)">Risk Level</th>
+    </tr></thead><tbody id="tb_ls"></tbody></table>
+  </div>
+  <div class="pg" id="p_ls"></div>
+</div>
+
+<!-- TAB: SHIR Nodes -->
+<div class="tab-panel" id="tab-shir">
+  <div class="flt">
+    <select id="f_nd_adf" onchange="applyFilter('nd')"><option value="">All Data Factories</option>{shir_adf_o}</select>
+    <select id="f_nd_ir"  onchange="applyFilter('nd')"><option value="">All SHIR Names</option></select>
+    <select id="f_nd_st"  onchange="applyFilter('nd')"><option value="">All Node Statuses</option></select>
+    <select onchange="changePageSize('nd',this.value)">
+      <option value="25" selected>25 per page</option>
+      <option value="50">50 per page</option>
+      <option value="100">100 per page</option>
+    </select>
+    <button class="rst" onclick="resetFilter('nd')">Reset</button>
+  </div>
+  <div class="tc">
+    <input type="text" id="s_nd" placeholder="Search SHIR nodes..." oninput="doSearch('nd',this.value)"/>
+    <button class="btn-export" onclick="exportCSV('nd','SHIR_Nodes.csv')">Export CSV</button>
+  </div>
+  <div class="tw">
+    <table id="t_nd" class="dt"><thead><tr>
+      <th onclick="sortTable('nd',0)">Data Factory</th>
+      <th onclick="sortTable('nd',1)">SHIR Name</th>
+      <th onclick="sortTable('nd',2)">Node Name</th>
+      <th onclick="sortTable('nd',3)">Machine Name</th>
+      <th onclick="sortTable('nd',4)">IP Address</th>
+      <th onclick="sortTable('nd',5)">Node Status</th>
+      <th onclick="sortTable('nd',6)">Version</th>
+      <th onclick="sortTable('nd',7)">OS Type</th>
+      <th onclick="sortTable('nd',8)">Active Jobs</th>
+      <th onclick="sortTable('nd',9)">Max Concurrent Jobs</th>
+      <th onclick="sortTable('nd',10)">Active Dispatcher</th>
+      <th onclick="sortTable('nd',11)">Last Heartbeat</th>
+    </tr></thead><tbody id="tb_nd"></tbody></table>
+  </div>
+  <div class="pg" id="p_nd"></div>
+</div>
+
+<!-- TAB: Integration Runtimes -->
+<div class="tab-panel" id="tab-ir">
+  <div class="flt">
+    <select id="f_ir_adf"   onchange="applyFilter('ir')"><option value="">All Data Factories</option>{ir_adf_o}</select>
+    <select id="f_ir_type"  onchange="applyFilter('ir')"><option value="">All IR Types</option>{ir_type_o}</select>
+    <select id="f_ir_state" onchange="applyFilter('ir')"><option value="">All States</option>{ir_state_o}</select>
+    <select onchange="changePageSize('ir',this.value)">
+      <option value="15" selected>15 per page</option>
+      <option value="25">25 per page</option>
+      <option value="50">50 per page</option>
+    </select>
+    <button class="rst" onclick="resetFilter('ir')">Reset</button>
+  </div>
+  <div class="tc">
+    <input type="text" id="s_ir" placeholder="Search integration runtimes..." oninput="doSearch('ir',this.value)"/>
+    <button class="btn-export" onclick="exportCSV('ir','Integration_Runtimes.csv')">Export CSV</button>
+  </div>
+  <div class="tw">
+    <table id="t_ir" class="dt"><thead><tr>
+      <th onclick="sortTable('ir',0)">Data Factory</th>
+      <th onclick="sortTable('ir',1)">Integration Runtime Name</th>
+      <th onclick="sortTable('ir',2)">Type</th>
+      <th onclick="sortTable('ir',3)">State</th>
+      <th onclick="sortTable('ir',4)">Linked Services Count</th>
+      <th onclick="sortTable('ir',5)">Action Taken</th>
+      <th onclick="sortTable('ir',6)">Readiness Wait (sec)</th>
+      <th onclick="sortTable('ir',7)">Details</th>
+    </tr></thead><tbody id="tb_ir"></tbody></table>
+  </div>
+  <div class="pg" id="p_ir"></div>
+</div>
+
+<!-- TAB: Credential Audit -->
+<div class="tab-panel" id="tab-cr">
+  <div class="flt">
+    <select id="f_cr_adf"  onchange="applyFilter('cr')"><option value="">All Data Factories</option>{adf_o}</select>
+    <select id="f_cr_type" onchange="applyFilter('cr')"><option value="">All Linked Service Types</option>{cr_type_o}</select>
+    <select id="f_cr_meth" onchange="applyFilter('cr')"><option value="">All Credential Methods</option>{cr_meth_o}</select>
+    <select id="f_cr_risk" onchange="applyFilter('cr')"><option value="">All Risk Levels</option>{cr_risk_o}</select>
+    <select onchange="changePageSize('cr',this.value)">
+      <option value="25" selected>25 per page</option>
+      <option value="50">50 per page</option>
+      <option value="100">100 per page</option>
+    </select>
+    <button class="rst" onclick="resetFilter('cr')">Reset</button>
+  </div>
+  <div class="tc">
+    <input type="text" id="s_cr" placeholder="Search credentials..." oninput="doSearch('cr',this.value)"/>
+    <button class="btn-export" onclick="exportCSV('cr','Credential_Audit.csv')">Export CSV</button>
+  </div>
+  <div class="tw">
+    <table id="t_cr" class="dt"><thead><tr>
+      <th onclick="sortTable('cr',0)">Data Factory</th>
+      <th onclick="sortTable('cr',1)">Linked Service Name</th>
+      <th onclick="sortTable('cr',2)">Linked Service Type</th>
+      <th onclick="sortTable('cr',3)">Credential Method</th>
+      <th onclick="sortTable('cr',4)">Risk Level</th>
+      <th onclick="sortTable('cr',5)">Details</th>
+    </tr></thead><tbody id="tb_cr"></tbody></table>
+  </div>
+  <div class="pg" id="p_cr"></div>
+</div>
+
+<!-- TAB: Parameterized -->
+<div class="tab-panel" id="tab-pm">
+  <div class="notice">
+    <strong>About Parameterized Linked Services:</strong>
+    These linked services use runtime expressions or dynamic configuration and cannot be
+    connectivity-tested without actual runtime parameter values.
+    They are <em>not failures</em> &mdash; they are intentionally dynamic.
+    Verify connectivity via pipeline test runs or integration tests in your CI/CD pipeline.
+  </div>
+  <div class="flt">
+    <select id="f_pm_adf" onchange="applyFilter('pm')"><option value="">All Data Factories</option>{adf_o}</select>
+    <select id="f_pm_pt"  onchange="applyFilter('pm')"><option value="">All Param Types</option>{pt_o}</select>
+    <select onchange="changePageSize('pm',this.value)">
+      <option value="25" selected>25 per page</option>
+      <option value="50">50 per page</option>
+      <option value="100">100 per page</option>
+    </select>
+    <button class="rst" onclick="resetFilter('pm')">Reset</button>
+  </div>
+  <div class="tc">
+    <input type="text" id="s_pm" placeholder="Search parameterized services..." oninput="doSearch('pm',this.value)"/>
+    <button class="btn-export" onclick="exportCSV('pm','Parameterized_Linked_Services.csv')">Export CSV</button>
+  </div>
+  <div class="tw">
+    <table id="t_pm" class="dt"><thead><tr>
+      <th onclick="sortTable('pm',0)">Data Factory</th>
+      <th onclick="sortTable('pm',1)">Linked Service Name</th>
+      <th onclick="sortTable('pm',2)">Linked Service Type</th>
+      <th onclick="sortTable('pm',3)">Parameterization Type</th>
+      <th onclick="sortTable('pm',4)">Credential Method</th>
+      <th onclick="sortTable('pm',5)">Risk Level</th>
+      <th onclick="sortTable('pm',6)">Reason / Parameter Locations</th>
+    </tr></thead><tbody id="tb_pm"></tbody></table>
+  </div>
+  <div class="pg" id="p_pm"></div>
+</div>
+
+<!-- TAB: Private Endpoints -->
+<div class="tab-panel" id="tab-pe">
+  <div class="flt">
+    <select id="f_pe_adf" onchange="applyFilter('pe')"><option value="">All Data Factories</option>{pe_adf_o}</select>
+    <select id="f_pe_st"  onchange="applyFilter('pe')"><option value="">All Statuses</option>{pe_status_o}</select>
+    <select id="f_pe_grp" onchange="applyFilter('pe')"><option value="">All Group IDs</option>{pe_group_o}</select>
+    <select onchange="changePageSize('pe',this.value)">
+      <option value="25" selected>25 per page</option>
+      <option value="50">50 per page</option>
+      <option value="100">100 per page</option>
+    </select>
+    <button class="rst" onclick="resetFilter('pe')">Reset</button>
+  </div>
+  <div class="tc">
+    <input type="text" id="s_pe" placeholder="Search private endpoints..." oninput="doSearch('pe',this.value)"/>
+    <button class="btn-export" onclick="exportCSV('pe','Managed_Private_Endpoints.csv')">Export CSV</button>
+  </div>
+  <div class="tw">
+    <table id="t_pe" class="dt"><thead><tr>
+      <th onclick="sortTable('pe',0)">Data Factory</th>
+      <th onclick="sortTable('pe',1)">Managed Virtual Network</th>
+      <th onclick="sortTable('pe',2)">Endpoint Name</th>
+      <th onclick="sortTable('pe',3)">Group ID</th>
+      <th onclick="sortTable('pe',4)">Approval Status</th>
+      <th onclick="sortTable('pe',5)">Provisioning State</th>
+      <th onclick="sortTable('pe',6)">Fully Qualified Domain Names</th>
+      <th onclick="sortTable('pe',7)">Description</th>
+    </tr></thead><tbody id="tb_pe"></tbody></table>
+  </div>
+  <div class="pg" id="p_pe"></div>
+</div>
+
+<!-- TAB: Governance Findings -->
+<div class="tab-panel" id="tab-fn">
+  <div id="findingsBody"></div>
+</div>
+
+<div class="foot">
+  Azure Data Factory Governance Report &middot; Generated {g} &middot;
+  {ta} Data Factories &middot; {tl} Linked Services &middot; {len(findings)} Governance Findings
+</div>
+</div>
+<!-- JS_PLACEHOLDER -->
+</body>
+</html>"""
+
+    # ── Inject JS (plain string replace — no f-string parsing of JS) ───────
+    html_out = html_body.replace("<!-- JS_PLACEHOLDER -->", JS_BLOCK)
+
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(html_out)
+    print(f"  Report saved: {path}")
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+
+def main():
+    print("")
+    print("=" * 70)
+    print("  Azure Data Factory Governance Report")
+    print(
+        f"  Mode: {MODE} | IA Auto-Enable: {AUTO_ENABLE_IA} "
+        f"({IA_AUTO_TERMINATION_MINUTES}m)"
+    )
+    print(
+        f"  Workers: IR={MAX_IR_WORKERS}, "
+        f"Test={MAX_TEST_WORKERS}, "
+        f"Discovery={MAX_DISCOVERY_WORKERS}"
+    )
+    print("=" * 70)
+    print("")
+
+    print("[Step 1] Authenticating with Azure...")
+    token = get_token()
+    print("  Authentication successful.\n")
+
+    if MODE == "individual":
+        targets = [INDIVIDUAL_TARGET]
+    elif MODE == "bulk":
+        targets = BULK_TARGETS
+    elif MODE == "auto":
+        print("[Step 1b] Auto-discovering Azure Data Factories...")
+        targets = auto_discover(token)
+        if not targets:
+            print("  No Azure Data Factories found.")
+            sys.exit(0)
+        print("")
+    else:
+        print(f"ERROR: Unknown MODE '{MODE}'")
+        sys.exit(1)
+
+    print(f"  {len(targets)} Data Factory(s) targeted:")
+    for i, t in enumerate(targets, 1):
+        print(
+            f"    {i:>3}. {t['data_factory_name']}"
+            f" | {t['resource_group']}"
+            f" | {t['subscription_name']}"
+        )
+    print("")
+
+    overall_start = time.monotonic()
+
+    print(
+        f"[Step 2] Fetching linked services, integration runtime details, "
+        f"and managed private endpoints..."
+    )
+    adf_data, all_endpoints = [], []
+
+    with ThreadPoolExecutor(max_workers=MAX_DISCOVERY_WORKERS) as ex:
+        futs = {ex.submit(_fetch_adf_data, token, t): t for t in targets}
+        for f in as_completed(futs):
+            t = futs[f]
+            try:
+                d = f.result()
+                eps = d.pop("endpoints", [])
+                all_endpoints.extend(eps)
+                adf_data.append(d)
+                shir_count = sum(
+                    len(info.get("shir_nodes", []))
+                    for info in d["ir_map"].values()
+                    if info.get("type") == "SelfHosted"
+                )
+                print(
+                    f"  {t['data_factory_name']:45s}: "
+                    f"{len(d['services']):>4} linked service(s), "
+                    f"{len(d['ir_map'])} IR(s)"
+                    + (f", {shir_count} SHIR node(s)" if shir_count else "")
+                    + (f", {len(eps)} private endpoint(s)" if eps else "")
+                )
+            except Exception as exc:
+                print(f"  ERROR {t['data_factory_name']}: {exc}")
+
+    tls = sum(len(d["services"]) for d in adf_data)
+    print(
+        f"\n  Totals: {tls} linked services across {len(adf_data)} "
+        f"Data Factory(s), {len(all_endpoints)} managed private endpoint(s) "
+        f"({round(time.monotonic() - overall_start, 1)}s)\n"
+    )
+
+    # Step 3: Build IR check list and warm up Managed IRs
+    irc, tasks = [], []
+    for d in adf_data:
+        t = d["target"]
+        for irn, info in d["ir_map"].items():
+            lsc = sum(1 for ls in d["services"] if get_ir(ls) == irn)
+            state = info.get("ia_state") or ir_state_fetch(
+                token,
+                t["subscription_id"],
+                t["resource_group"],
+                t["data_factory_name"],
+                irn,
+            )
+            ia_is_on = ia_on(info)
+
+            entry = {
+                "adf_name":                t["data_factory_name"],
+                "ir_name":                 irn,
+                "ir_type":                 info["type"],
+                "ir_type_display":         ir_disp(info["type"], info.get("is_ssis", False)),
+                "ir_state":                state,
+                "action_taken":            "None",
+                "readiness_wait":          None,
+                "ls_count":                lsc,
+                "shir_nodes":              info.get("shir_nodes", []),
+                "details":                 "",
+            }
+
+            if not needs_ia(info):
+                entry["action_taken"] = (
+                    "Self-Hosted IR" if info["type"] == "SelfHosted"
+                    else "SSIS Integration Runtime" if info.get("is_ssis")
+                    else "N/A"
+                )
+            elif AUTO_ENABLE_IA:
+                tasks.append({
+                    "sub":     t["subscription_id"],
+                    "rg":      t["resource_group"],
+                    "adf":     t["data_factory_name"],
+                    "irn":     irn,
+                    "entry":   entry,
+                    "already": ia_is_on is True,
+                })
+
+            irc.append(entry)
+
+    already_on  = sum(1 for t in tasks if t["already"])
+    need_enable = len(tasks) - already_on
+
+    if tasks:
+        print(
+            f"[Step 3] Warming up {len(tasks)} Managed IR(s): "
+            f"{already_on} already enabled, {need_enable} to enable..."
+        )
+        ir_start = time.monotonic()
+        with ThreadPoolExecutor(max_workers=MAX_IR_WORKERS) as ex:
+            futs = {ex.submit(warmup_ir, token, t): t for t in tasks}
+            for f in as_completed(futs):
+                t = futs[f]
+                try:
+                    res = f.result()
+                    e = t["entry"]
+                    st = res["st"]
+                    if st == "not_supported":
+                        e["action_taken"] = "SSIS Integration Runtime"
+                    elif st == "ready":
+                        e["action_taken"]   = res["act"]
+                        e["readiness_wait"] = res["w"]
+                        e["details"]        = f"Ready in {res['w']}s"
+                    elif st == "timeout":
+                        e["action_taken"]   = res["act"]
+                        e["readiness_wait"] = res["w"]
+                        e["details"]        = f"Timed out after {res['w']}s"
+                    else:
+                        e["action_taken"] = res["act"]
+                    print(
+                        f"  {res['adf']} / {res['irn']}: "
+                        f"{e['action_taken']} (waited {res['w']}s)"
+                    )
+                except Exception as exc:
+                    print(f"  ERROR {t['adf']} / {t['irn']}: {exc}")
+        print(
+            f"  IR warmup complete: "
+            f"{round(time.monotonic() - ir_start, 1)}s\n"
+        )
+    else:
+        print("[Step 3] No Managed Integration Runtimes require warmup.\n")
+
+    # Step 4: Test linked services
+    print(
+        f"[Step 4] Testing {tls} linked service(s) "
+        f"({MAX_TEST_WORKERS} parallel workers)..."
+    )
+    test_start = time.monotonic()
+    all_tasks  = []
+    for d in adf_data:
+        t    = d["target"]
+        svcs = d["services"][:TEST_LIMIT] if TEST_LIMIT > 0 else d["services"]
+        for ls in svcs:
+            irn  = get_ir(ls)
+            info = d["ir_map"].get(irn, {})
+            all_tasks.append({
+                "token": token,
+                "sub":   t["subscription_id"],
+                "rg":    t["resource_group"],
+                "adf":   t["data_factory_name"],
+                "sname": t["subscription_name"],
+                "ls":    ls,
+                "irn":   irn,
+                "ird":   ir_disp(
+                    info.get("type", "Unknown"),
+                    info.get("is_ssis", False),
+                ),
+            })
+
+    records, done, total = [], 0, len(all_tasks)
+    with ThreadPoolExecutor(max_workers=MAX_TEST_WORKERS) as ex:
+        futs = {
+            ex.submit(
+                test_ls,
+                t["token"], t["sub"], t["rg"], t["adf"],
+                t["sname"], t["ls"], t["irn"], t["ird"],
+            ): t
+            for t in all_tasks
+        }
+        for f in as_completed(futs):
+            done += 1
+            try:
+                records.append(f.result())
+            except Exception as exc:
+                t = futs[f]
+                print(
+                    f"  ERROR: {t['adf']} / "
+                    f"{t['ls'].get('name', '?')}: {exc}"
+                )
+            if done % 50 == 0 or done == total:
+                pct = round(done / total * 100) if total else 100
+                rate = round(done / max(time.monotonic() - test_start, 0.1), 1)
+                print(
+                    f"  Progress: {done}/{total} ({pct}%) "
+                    f"@ {rate} linked services/sec"
+                )
+
+    records.sort(key=lambda r: (r["adf_name"], r["linked_service_name"]))
+    test_elapsed = round(time.monotonic() - test_start, 1)
+    print(
+        f"  Testing complete: {test_elapsed}s "
+        f"({round(total / max(test_elapsed, 0.1), 1)} linked services/sec)\n"
+    )
+
+    # Summaries
+    param_records = [r for r in records if r.get("is_parameterized")]
+    param_types   = {}
+    for r in param_records:
+        pt = r.get("param_type", "unknown")
+        param_types[pt] = param_types.get(pt, 0) + 1
+
+    c_kv  = sum(1 for r in records if "Key Vault"        in r.get("credential_method", ""))
+    c_mi  = sum(1 for r in records if "Managed Identity" in r.get("credential_method", ""))
+    c_hc  = sum(1 for r in records if "Hardcoded"        in r.get("credential_method", ""))
+    c_sp  = sum(1 for r in records if r.get("credential_method") == "Service Principal")
+    c_an  = sum(1 for r in records if r.get("credential_method") == "Anonymous")
+    c_unk = sum(1 for r in records if r.get("credential_risk") == "Unknown")
+
+    print("  Parameterized linked service summary:")
+    print(f"    Total: {len(param_records)}")
+    for pt, cnt in sorted(param_types.items()):
+        print(f"      {pt:<28}: {cnt}")
+    print("\n  Credential audit summary:")
+    print(f"    Key Vault               : {c_kv}")
+    print(f"    Managed Identity        : {c_mi}")
+    print(f"    Hardcoded (HIGH RISK)   : {c_hc}")
+    print(f"    Service Principal       : {c_sp}")
+    print(f"    Anonymous               : {c_an}")
+    print(f"    Unknown                 : {c_unk}\n")
+
+    print("[Step 5] Analysing governance findings...")
+    findings = analyze_governance(adf_data, records, irc, all_endpoints, token)
+    print(f"  {len(findings)} governance finding(s) identified.\n")
+
+    if not records:
+        print("  No linked services found -- nothing to report.")
+        sys.exit(0)
+
+    print("[Step 6] Generating HTML report...")
+    os.makedirs(OUTPUT_PATH, exist_ok=True)
+    report_path = os.path.join(OUTPUT_PATH, REPORT_FILENAME)
+    gen_html(records, report_path, irc, findings, all_endpoints)
+
+    ok      = sum(1 for r in records if r["status"] == "Connection Successful")
+    fl      = sum(1 for r in records if r["status"] == "Connection Failed")
+    sk_type = sum(
+        1 for r in records
+        if r["status"] == "Skipped" and r["error_code"] == SKIP_REASON_TYPE
+    )
+    elapsed = round(time.monotonic() - overall_start, 1)
+
+    print("")
+    print("=" * 70)
+    print("  FINAL SUMMARY")
+    print("=" * 70)
+    print(f"  Data Factories                 : {len(targets)}")
+    print(f"  Linked Services                : {len(records)}")
+    print(f"  Connection Successful          : {ok}")
+    print(f"  Connection Failed              : {fl}")
+    print(f"  Skipped (Parameterized)        : {len(param_records)}")
+    print(f"  Skipped (Type Not Supported)   : {sk_type}")
+    print(f"  Key Vault Credentials          : {c_kv}")
+    print(f"  Managed Identity Credentials   : {c_mi}")
+    print(f"  Hardcoded Secrets (HIGH RISK)  : {c_hc}")
+    print(
+        f"  Managed Private Endpoints      : {len(all_endpoints)} "
+        f"({sum(1 for ep in all_endpoints if ep['status'].lower() not in ('approved',''))} pending)"
+    )
+    print(f"  Governance Findings            : {len(findings)}")
+    print(f"  Total Elapsed Time             : {elapsed}s ({round(elapsed / 60, 1)} min)")
+    print(
+        f"  Throughput                     : "
+        f"{round(len(records) / max(elapsed, 0.1), 1)} linked services/sec"
+    )
+    print("=" * 70)
+    print(f"\n  Report saved to: {os.path.abspath(report_path)}\n")
+
+
+if __name__ == "__main__":
+    main()
